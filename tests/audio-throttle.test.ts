@@ -23,14 +23,24 @@ interface AudioManifestTrack {
   source: string;
   license: string;
   targetLufs: number;
+  measuredLufs?: number | null;
   truePeakDbtp: number;
+  measuredTruePeakDbtp?: number;
   lra: number;
+  bitrateKbps?: number;
+  channels?: 1 | 2;
   durationSec: number;
   bytes: number;
 }
 
 interface AudioManifest {
   source: string;
+  budgets?: {
+    l1SfxTargetMaxBytes?: number;
+    l1SfxMaxBytes: number;
+    l1SfxActualBytes: number;
+    l2BgmMaxSingleBytes: number;
+  };
   tracks: AudioManifestTrack[];
 }
 
@@ -38,7 +48,7 @@ describe('Audio assets manifest & budget contracts', () => {
   it('registers all 16 L1 SFX and 2 L2 BGM tracks with provenance and loudness metadata', () => {
     expect(existsSync(MANIFEST_PATH)).toBe(true);
     const manifest = JSON.parse(readFileSync(MANIFEST_PATH, 'utf8')) as AudioManifest;
-    expect(manifest.source).toBe('procedural-deadfire-v1');
+    expect(manifest.source).toBe('procedural-deadfire-v2');
 
     const byId = new Map(manifest.tracks.map((t) => [t.id, t]));
     for (const sfxId of L1_SFX_IDS) {
@@ -46,10 +56,13 @@ describe('Audio assets manifest & budget contracts', () => {
       expect(entry, `Missing L1 SFX manifest entry: ${sfxId}`).toBeDefined();
       expect(entry!.tier).toBe('L1');
       expect(entry!.category).toBe('sfx');
-      expect(entry!.source).toBe('procedural-deadfire-v1');
+      expect(entry!.source).toBe('procedural-deadfire-v2');
       expect(entry!.license.length).toBeGreaterThan(0);
       expect([-14, -11]).toContain(entry!.targetLufs);
       expect(entry!.truePeakDbtp).toBeLessThanOrEqual(-1.0);
+      if (typeof entry!.measuredTruePeakDbtp === 'number') {
+        expect(entry!.measuredTruePeakDbtp).toBeLessThanOrEqual(-1.0);
+      }
     }
 
     for (const bgmId of ['bgm_lobby', 'bgm_battle']) {
@@ -59,12 +72,15 @@ describe('Audio assets manifest & budget contracts', () => {
       expect(entry!.category).toBe('bgm');
       expect(entry!.targetLufs).toBe(-18);
       expect(entry!.truePeakDbtp).toBeLessThanOrEqual(-1.0);
+      if (typeof entry!.measuredTruePeakDbtp === 'number') {
+        expect(entry!.measuredTruePeakDbtp).toBeLessThanOrEqual(-1.0);
+      }
       expect(entry!.durationSec).toBeGreaterThanOrEqual(10);
       expect(entry!.durationSec).toBeLessThanOrEqual(16);
     }
   });
 
-  it('keeps all L1 SFX files present on disk with total size <= 200 KB and each BGM <= 180 KB', () => {
+  it('keeps all L1 SFX files present on disk with total size <= 180 KB target (hard <= 200 KB) and each BGM <= 180 KB', () => {
     const manifest = JSON.parse(readFileSync(MANIFEST_PATH, 'utf8')) as AudioManifest;
     let l1TotalBytes = 0;
 
@@ -82,7 +98,11 @@ describe('Audio assets manifest & budget contracts', () => {
       }
     }
 
+    expect(l1TotalBytes).toBeLessThanOrEqual(180 * 1024);
     expect(l1TotalBytes).toBeLessThanOrEqual(200 * 1024);
+    if (manifest.budgets) {
+      expect(manifest.budgets.l1SfxActualBytes).toBe(l1TotalBytes);
+    }
   });
 });
 

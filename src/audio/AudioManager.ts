@@ -85,6 +85,26 @@ const BGM_PATHS: Readonly<Record<BgmTrack, string>> = {
 };
 
 const BGM_VOLUME = 0.36;
+const BGM_DUCK_VOLUME = 0.17;
+const BGM_DUCK_HOLD_MS = 620;
+const BGM_DUCK_ATTACK_MS = 60;
+const BGM_DUCK_RELEASE_MS = 520;
+
+const HIGH_CONCURRENCY_SFX = new Set<SfxId>([
+  'gun_fire',
+  'hit_soft',
+  'hit_crit',
+  'fire_boom',
+  'ice_crack',
+  'emp_zap',
+]);
+
+const CLIMAX_DUCK_SFX = new Set<SfxId>([
+  'emergency_pulse',
+  'synergy_burst',
+  'boss_alarm',
+  'chest_mythic',
+]);
 
 interface MappedSfx {
   sfx: SfxId;
@@ -94,7 +114,7 @@ interface MappedSfx {
 function mapEventToSfx(ev: BattleEvent): MappedSfx | null {
   switch (ev.type) {
     case 'gun_fire':
-      return { sfx: 'gun_fire', volume: ev.barrage ? 0.56 : 0.42 };
+      return { sfx: 'gun_fire', volume: ev.barrage ? 0.58 : 0.44 };
 
     case 'skill_cast':
       switch (ev.skillId) {
@@ -119,10 +139,10 @@ function mapEventToSfx(ev: BattleEvent): MappedSfx | null {
     case 'enemy_hit':
       if (ev.immune) return null;
       if (ev.execute || ev.crit) {
-        return { sfx: 'hit_crit', volume: ev.execute ? 0.8 : 0.6 };
+        return { sfx: 'hit_crit', volume: ev.execute ? 0.84 : 0.64 };
       }
       if (ev.dot) return null;
-      return { sfx: 'hit_soft', volume: ev.blocked ? 0.25 : 0.35 };
+      return { sfx: 'hit_soft', volume: ev.blocked ? 0.25 : 0.36 };
 
     case 'enemy_killed':
       if (ev.isBoss) return { sfx: 'fire_boom', volume: 0.95 };
@@ -130,9 +150,9 @@ function mapEventToSfx(ev: BattleEvent): MappedSfx | null {
       return null;
 
     case 'explosion':
-      if (ev.element === 'ice') return { sfx: 'ice_crack', volume: ev.big ? 0.85 : 0.68 };
-      if (ev.element === 'electric') return { sfx: 'emp_zap', volume: ev.big ? 0.85 : 0.68 };
-      return { sfx: 'fire_boom', volume: ev.big ? 0.92 : 0.7 };
+      if (ev.element === 'ice') return { sfx: 'ice_crack', volume: ev.big ? 0.86 : 0.7 };
+      if (ev.element === 'electric') return { sfx: 'emp_zap', volume: ev.big ? 0.86 : 0.7 };
+      return { sfx: 'fire_boom', volume: ev.big ? 0.94 : 0.74 };
 
     case 'chain_arc':
       return { sfx: 'emp_zap', volume: 0.5 };
@@ -247,6 +267,7 @@ export class AudioManager {
   private readonly bgmPool = new Map<BgmTrack, Howl>();
   private activeBgm: BgmTrack | null = null;
   private desiredBgm: BgmTrack | null = null;
+  private duckTimer: ReturnType<typeof setTimeout> | null = null;
   private paused = false;
   private muted = false;
   private unlocked = false;
@@ -341,6 +362,7 @@ export class AudioManager {
     if (!hasBrowserAudio()) return;
 
     if (paused) {
+      this.clearDuckTimer();
       for (const howl of this.bgmPool.values()) {
         try {
           if (howl.playing()) howl.pause();
@@ -361,6 +383,7 @@ export class AudioManager {
     if (!hasBrowserAudio()) return;
 
     if (muted) {
+      this.clearDuckTimer();
       for (const howl of this.bgmPool.values()) {
         try {
           if (howl.playing()) howl.pause();
@@ -395,7 +418,7 @@ export class AudioManager {
       const howl = new Howl({
         src: [SFX_PATHS[id]],
         preload: true,
-        pool: 6,
+        pool: HIGH_CONCURRENCY_SFX.has(id) ? 10 : 6,
       });
       this.sfxPool.set(id, howl);
       return howl;
@@ -431,8 +454,55 @@ export class AudioManager {
       const soundId = howl.play();
       howl.volume(volume, soundId);
       howl.rate(rate, soundId);
+      if (CLIMAX_DUCK_SFX.has(id)) {
+        this.duckActiveBgm();
+      }
     } catch {
       // Ignore audio failures silently
+    }
+  }
+
+  private duckActiveBgm(): void {
+    if (!this.activeBgm || this.paused || this.muted) return;
+    const bgm = this.bgmPool.get(this.activeBgm);
+    if (!bgm) return;
+
+    try {
+      if (!bgm.playing()) return;
+      const currentVol = typeof bgm.volume() === 'number' ? (bgm.volume() as number) : BGM_VOLUME;
+      if (typeof bgm.fade === 'function') {
+        bgm.fade(currentVol, BGM_DUCK_VOLUME, BGM_DUCK_ATTACK_MS);
+      } else {
+        bgm.volume(BGM_DUCK_VOLUME);
+      }
+      this.clearDuckTimer();
+      const targetTrack = this.activeBgm;
+      this.duckTimer = setTimeout(() => {
+        this.duckTimer = null;
+        if (this.paused || this.muted || this.activeBgm !== targetTrack) return;
+        const activeHowl = this.bgmPool.get(targetTrack);
+        if (!activeHowl) return;
+        try {
+          if (activeHowl.playing()) {
+            if (typeof activeHowl.fade === 'function') {
+              activeHowl.fade(BGM_DUCK_VOLUME, BGM_VOLUME, BGM_DUCK_RELEASE_MS);
+            } else {
+              activeHowl.volume(BGM_VOLUME);
+            }
+          }
+        } catch {
+          // Ignore fade restore failures
+        }
+      }, BGM_DUCK_HOLD_MS);
+    } catch {
+      // Ignore duck failures silently
+    }
+  }
+
+  private clearDuckTimer(): void {
+    if (this.duckTimer !== null) {
+      clearTimeout(this.duckTimer);
+      this.duckTimer = null;
     }
   }
 
@@ -450,6 +520,7 @@ export class AudioManager {
   }
 
   private stopAllBgm(): void {
+    this.clearDuckTimer();
     for (const howl of this.bgmPool.values()) {
       try {
         howl.stop();

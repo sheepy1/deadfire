@@ -23,6 +23,7 @@ const RSVG = '/opt/homebrew/bin/rsvg-convert';
 
 const ATLAS_SIZE = 2048;
 const PACK_PADDING = 2;
+const ATLAS_WEBP_BUDGET_BYTES = 980 * 1024; // 980 KB hard ceiling for battle-atlas.webp
 const L1_BUDGET_BYTES = Math.floor(1.35 * 1024 * 1024); // 1.35 MB hard ceiling
 
 interface RgbaImage {
@@ -304,6 +305,7 @@ async function encodeWebpFromPngBuffer(
   outPath: string,
   quality = 84,
   alphaQuality = 95,
+  extraArgs: readonly string[] = [],
 ): Promise<void> {
   const tmpPng = `${outPath}.tmp.png`;
   await writeFile(tmpPng, pngBuffer);
@@ -316,6 +318,7 @@ async function encodeWebpFromPngBuffer(
       String(alphaQuality),
       '-m',
       '6',
+      ...extraArgs,
       tmpPng,
       '-o',
       outPath,
@@ -915,9 +918,11 @@ function renderTornadoFrame(
   cutout: RgbaImage,
   outW: number,
   outH: number,
-  waveFrame: 0 | 1,
+  frameIdx: number,
+  totalFrames: number,
+  element: 'wind' | 'fire' | 'ice',
 ): RgbaImage {
-  // Align funnel ground tip horizontally to center so micro-mirror breathing stays pinned
+  // Align funnel ground tip horizontally to center so cyclic rotation stays rock-solid pinned
   let tipSumX = 0;
   let tipSumW = 0;
   const tipStartY = Math.floor(cutout.h * 0.84);
@@ -931,11 +936,13 @@ function renderTornadoFrame(
     }
   }
   const srcTipX = tipSumW > 0 ? tipSumX / tipSumW : cutout.w * 0.5;
-  const srcCenterX = cutout.w * 0.5 + (srcTipX - cutout.w * 0.5) * 0.7;
+  const srcCenterX = cutout.w * 0.5 + (srcTipX - cutout.w * 0.5) * 0.72;
 
-  const fitMargin = waveFrame === 0 ? 0.94 : 0.91;
+  const phase = (frameIdx % totalFrames) / totalFrames; // [0..1) seamless loop
+  const tau = phase * Math.PI * 2;
+  const fitMargin = 0.91;
   const scale = Math.min((outW * fitMargin) / cutout.w, (outH * fitMargin) / cutout.h);
-  // Pin bottom of funnel right at y = 0.96 * outH (anchor y = 0.86 sits squarely on lower tip zone)
+  // Pin bottom of funnel cleanly at y = 0.965 * outH (anchor y = 0.86 sits on lower tip zone)
   const dstBottomY = outH * 0.965;
   const dstCenterX = outW * 0.5;
 
@@ -945,22 +952,17 @@ function renderTornadoFrame(
 
   for (let y = 0; y < outH; y++) {
     const normY = (y + 0.5) / outH;
-    // Smooth horizontal sinusoidal S-wave along funnel height (anchored at ground tip)
-    const tipPin = smoothstep(0.95, 0.14, normY);
+    // Ground tip stays anchored while upper funnel body rides a smooth traveling helical wave
+    const tipPin = smoothstep(0.95, 0.1, normY);
+    const upperSwayPin = smoothstep(0.58, 0.05, normY);
     const waveShiftPx =
-      waveFrame === 1
-        ? Math.sin(normY * Math.PI * 2.75 + 0.35) * (outW * 0.044) * tipPin
-        : 0;
-    const vertRipplePx =
-      waveFrame === 1
-        ? Math.cos(normY * Math.PI * 3.1) * (outH * 0.012) * tipPin
-        : 0;
-    const bandPulse =
-      waveFrame === 1
-        ? 1 + 0.075 * Math.sin(normY * Math.PI * 5.2 + 0.6) * tipPin
-        : 1;
+      Math.sin(normY * 10.0 - tau) * (outW * 0.036) * tipPin +
+      Math.sin(tau + 0.5) * (outW * 0.022) * upperSwayPin;
+    const vertRipplePx = Math.cos(normY * 9.0 - tau) * (outH * 0.011) * tipPin;
+    const widthMod = 1 + 0.034 * Math.cos(normY * 8.0 - tau) * tipPin;
 
     for (let x = 0; x < outW; x++) {
+      const normX = (x + 0.5 - dstCenterX) / (outW * 0.5);
       let accR = 0;
       let accG = 0;
       let accB = 0;
@@ -970,7 +972,7 @@ function renderTornadoFrame(
         for (let ox = 0; ox < 2; ox++) {
           const px = x + 0.5 + offsets[ox]! - waveShiftPx;
           const py = y + 0.5 + offsets[oy]! - vertRipplePx;
-          const sx = srcCenterX + (px - dstCenterX) / scale;
+          const sx = srcCenterX + (px - dstCenterX) / (scale * widthMod);
           const sy = cutout.h + (py - dstBottomY) / scale;
           sampleBilinearPremul(cutout, sx, sy, sample);
           const a = sample[3] / 255;
@@ -989,14 +991,524 @@ function renderTornadoFrame(
         out[o + 2] = 0;
         out[o + 3] = 0;
       } else {
-        out[o] = clampByte((accR / accA) * bandPulse);
-        out[o + 1] = clampByte((accG / accA) * bandPulse);
-        out[o + 2] = clampByte((accB / accA) * bandPulse);
+        // Traveling helical specular wind-ribbon sweep climbing up the funnel across the 6 frames
+        const helixBand = 0.5 + 0.5 * Math.sin(normY * 13.5 - normX * 3.8 - tau);
+        const sheen = 1 + 0.13 * Math.pow(helixBand, 2.4) * tipPin;
+        out[o] = clampByte((accR / accA) * sheen);
+        out[o + 1] = clampByte((accG / accA) * sheen);
+        out[o + 2] = clampByte((accB / accA) * sheen);
+        out[o + 3] = clampByte(avgA * 255);
+      }
+    }
+  }
+
+  // Overlay subtle orbiting elemental streaks/sparks/crystals advancing seamlessly over 6 frames
+  const fx = new HdrCanvas(outW, outH);
+  const particleCol: Rgb =
+    element === 'fire'
+      ? [1.0, 0.56, 0.1]
+      : element === 'ice'
+        ? [0.42, 0.88, 1.0]
+        : [0.45, 0.98, 0.78];
+  const coreCol: Rgb =
+    element === 'fire'
+      ? [1.0, 0.96, 0.68]
+      : element === 'ice'
+        ? [0.95, 0.99, 1.0]
+        : [0.9, 1.0, 0.95];
+
+  const orbits = [
+    { yFrac: 0.2, rx: 0.37, ry: 0.055, offset: 0.0 },
+    { yFrac: 0.34, rx: 0.31, ry: 0.048, offset: 1.95 },
+    { yFrac: 0.48, rx: 0.25, ry: 0.04, offset: 3.85 },
+    { yFrac: 0.63, rx: 0.18, ry: 0.032, offset: 5.15 },
+    { yFrac: 0.27, rx: 0.35, ry: 0.05, offset: 3.1 },
+    { yFrac: 0.56, rx: 0.21, ry: 0.035, offset: 0.9 },
+  ];
+  for (let i = 0; i < orbits.length; i++) {
+    const ob = orbits[i]!;
+    const ang = tau + ob.offset;
+    // Only highlight particles passing across the front half of the 3/4 funnel
+    const front = Math.sin(ang);
+    if (front < -0.15) continue;
+    const vis = smoothstep(-0.15, 0.4, front);
+    const px = dstCenterX + Math.cos(ang) * outW * ob.rx;
+    const py = outH * ob.yFrac + Math.sin(ang) * outH * ob.ry;
+    const tx = -Math.sin(ang) * (7 + i * 0.8);
+    const ty = Math.cos(ang) * 2.2 - 1.5;
+    if (element === 'ice' && i % 2 === 0) {
+      fx.splatStarGlint(px, py, 5.0, coreCol, 0.95 * vis, ang);
+    } else {
+      fx.drawGlowSegment(
+        px - tx * 0.55,
+        py - ty * 0.55,
+        px + tx * 0.55,
+        py + ty * 0.55,
+        0.75,
+        2.3,
+        coreCol,
+        particleCol,
+        0.88 * vis,
+        0.35,
+      );
+    }
+  }
+  const fxImg = fx.toRgbaImage(0.28);
+
+  // Additive blend orbital highlights safely onto the tornado frame
+  for (let i = 0; i < outW * outH; i++) {
+    const o = i * 4;
+    const fa = fxImg.data[o + 3]! / 255;
+    if (fa <= 0.01) continue;
+    const ba = out[o + 3]! / 255;
+    const newA = Math.min(1, ba + fa * (1 - ba));
+    if (newA <= 0.004) continue;
+    const pr = (out[o]! * ba + fxImg.data[o]! * fa) / newA;
+    const pg = (out[o + 1]! * ba + fxImg.data[o + 1]! * fa) / newA;
+    const pb = (out[o + 2]! * ba + fxImg.data[o + 2]! * fa) / newA;
+    out[o] = clampByte(pr);
+    out[o + 1] = clampByte(pg);
+    out[o + 2] = clampByte(pb);
+    out[o + 3] = clampByte(newA * 255);
+  }
+
+  return { w: outW, h: outH, data: out };
+}
+
+function renderExplosionFlipbookFrame(
+  cutout: RgbaImage,
+  size: number,
+  frameIdx: number,
+): RgbaImage {
+  const half = size * 0.5;
+  const c = new HdrCanvas(size, size);
+  const rng = makeRng(4409 + frameIdx * 1301);
+  const sample: [number, number, number, number] = [0, 0, 0, 0];
+  const offsets = [-0.25, 0.25];
+
+  // Frame parameters along physical detonation curve:
+  // 0: ignition flash -> 1: plasma burst -> 2-3: full peak thick-brush fireball -> 4-5: rolling flame cloud -> 6-7: dispersing embers
+  const frameCfg = [
+    { scale: 0.42, rotDeg: -16, radialPush: 0.0, hollow: 0.0, erode: 0.0, alphaMul: 0.92, hotBoost: 1.55, coolShift: 0.0 },
+    { scale: 0.70, rotDeg: -9, radialPush: 0.04, hollow: 0.0, erode: 0.0, alphaMul: 0.98, hotBoost: 1.32, coolShift: 0.0 },
+    { scale: 0.94, rotDeg: -2, radialPush: 0.0, hollow: 0.0, erode: 0.0, alphaMul: 1.0, hotBoost: 1.12, coolShift: 0.0 },
+    { scale: 1.00, rotDeg: 11, radialPush: 0.05, hollow: 0.0, erode: 0.03, alphaMul: 1.0, hotBoost: 1.06, coolShift: 0.04 },
+    { scale: 1.06, rotDeg: 20, radialPush: 0.14, hollow: 0.28, erode: 0.18, alphaMul: 0.95, hotBoost: 0.96, coolShift: 0.18 },
+    { scale: 1.11, rotDeg: 29, radialPush: 0.22, hollow: 0.46, erode: 0.36, alphaMul: 0.86, hotBoost: 0.88, coolShift: 0.32 },
+    { scale: 1.15, rotDeg: 37, radialPush: 0.27, hollow: 0.52, erode: 0.56, alphaMul: 0.72, hotBoost: 0.80, coolShift: 0.42 },
+    { scale: 1.18, rotDeg: 45, radialPush: 0.32, hollow: 0.56, erode: 0.74, alphaMul: 0.50, hotBoost: 0.72, coolShift: 0.50 },
+  ][frameIdx]!;
+
+  const baseScale = Math.min((size * 0.94) / cutout.w, (size * 0.94) / cutout.h) * frameCfg.scale;
+  const rotRad = (frameCfg.rotDeg * Math.PI) / 180;
+  const cosR = Math.cos(-rotRad);
+  const sinR = Math.sin(-rotRad);
+  const srcCx = cutout.w * 0.5;
+  const srcCy = cutout.h * 0.5;
+
+  // 1. Sample and dynamically morph the hand-painted thick-brush explosion cloud
+  for (let y = 0; y < size; y++) {
+    const ny = (y + 0.5 - half) / half;
+    for (let x = 0; x < size; x++) {
+      const nx = (x + 0.5 - half) / half;
+      const r = Math.hypot(nx, ny);
+      if (r >= 0.99) continue;
+
+      const borderFade = smoothstep(0.99, 0.84, r);
+      const pushFactor =
+        frameCfg.radialPush > 0
+          ? 1 - frameCfg.radialPush * smoothstep(0.1, 0.88, r) * (1 - r * 0.35)
+          : 1;
+
+      let accR = 0;
+      let accG = 0;
+      let accB = 0;
+      let accA = 0;
+      for (let oy = 0; oy < 2; oy++) {
+        for (let ox = 0; ox < 2; ox++) {
+          const dx = (x + 0.5 + offsets[ox]! - half) * pushFactor;
+          const dy = (y + 0.5 + offsets[oy]! - half) * pushFactor;
+          const rx = (dx * cosR - dy * sinR) / baseScale;
+          const ry = (dx * sinR + dy * cosR) / baseScale;
+          sampleBilinearPremul(cutout, srcCx + rx, srcCy + ry, sample);
+          const a = sample[3] / 255;
+          accR += sample[0] * a;
+          accG += sample[1] * a;
+          accB += sample[2] * a;
+          accA += a;
+        }
+      }
+
+      let avgA = (accA * 0.25) * frameCfg.alphaMul * borderFade;
+      if (avgA <= 0.008) continue;
+
+      let sr = (accR / accA) / 255;
+      let sg = (accG / accA) / 255;
+      let sb = (accB / accA) / 255;
+
+      // Organic billowing center opening for Frames 4-7 (heavily domain-warped so it NEVER looks like a geometric donut!)
+      if (frameCfg.hollow > 0) {
+        const billowWarp = warpedFbm2D(
+          nx * 2.4 + frameIdx * 0.85,
+          ny * 2.4 - frameIdx * 0.62,
+          7301 + frameIdx * 37,
+          1.15,
+          4,
+        );
+        const effR = r + (billowWarp - 0.5) * 0.46;
+        const cavityR = 0.14 + frameCfg.hollow * 0.46;
+        const cavityMask = smoothstep(cavityR - 0.16, cavityR + 0.26, effR);
+        // Fiery molten-orange inner flame lip (rich warm red-orange, zero olive/greenish cast!)
+        const innerLip =
+          Math.exp(-Math.pow((effR - cavityR) / 0.14, 2)) * (1 - frameCfg.erode * 0.55) * avgA;
+        if (innerLip > 0.02) {
+          c.addLight(x, y, 1.0, 0.44, 0.06, innerLip * 0.9);
+        }
+        avgA *= Math.max(0.14 * (1 - frameCfg.hollow * 0.7), cavityMask);
+      }
+
+      // Organic FBM wisp erosion for Frames 4-7 so cloud breaks into rolling fiery chunks & embers
+      if (frameCfg.erode > 0) {
+        const wisp = warpedFbm2D(
+          nx * 2.8 + frameIdx * 0.65,
+          ny * 2.8 - frameIdx * 0.48,
+          8111 + frameIdx * 53,
+          1.1,
+          4,
+        );
+        const keep = smoothstep(frameCfg.erode * 0.72 - 0.12, frameCfg.erode * 0.72 + 0.28, wisp);
+        avgA *= keep;
+      }
+
+      if (avgA <= 0.01) continue;
+
+      // Thermal shift: blazing hot white-gold on frames 0-3, rich fiery crimson-orange embers on frames 4-7
+      if (frameCfg.hotBoost > 1.0) {
+        const lift = frameCfg.hotBoost - 1.0;
+        sr = Math.min(1, sr * (1 + lift * 0.6) + lift * 0.35);
+        sg = Math.min(1, sg * (1 + lift * 0.55) + lift * 0.28);
+        sb = Math.min(1, sb * (1 + lift * 0.45) + lift * 0.18);
+      } else if (frameCfg.coolShift > 0) {
+        // Shift cooling cloud toward deep fiery crimson-amber (preserve red, trim green faster than red!)
+        const cs = frameCfg.coolShift;
+        sr = Math.min(1, sr * (1 - cs * 0.18) + cs * 0.08);
+        sg = sg * (1 - cs * 0.54);
+        sb = sb * (1 - cs * 0.72);
+      }
+
+      // Preserve rich painterly body in base layer + hot radiant punch in emit layer
+      c.overBase(x, y, sr, sg, sb, avgA * 0.92);
+      const emitStrength = Math.max(0, sr - 0.32) * avgA * (frameIdx <= 3 ? 0.55 : 0.42);
+      if (emitStrength > 0.01) {
+        c.addLight(x, y, sr, sg * 0.82, sb * 0.65, emitStrength);
+      }
+    }
+  }
+
+  // 2. Frame-specific commercial VFX accents (ignition flash, blast rays, thermal spikes, flying embers)
+  if (frameIdx === 0) {
+    // Blinding ignition flash + tight compression ring + initial starburst spikes
+    c.splatGlow(half, half, size * 0.34, [1.0, 0.72, 0.16], 1.45, 2.0);
+    c.splatGlow(half, half, size * 0.18, [1.0, 0.99, 0.92], 2.6, 1.7);
+    c.splatStarGlint(half, half, size * 0.42, [1.0, 0.97, 0.84], 2.2, 0.12);
+    c.splatStarGlint(half, half, size * 0.32, [1.0, 0.84, 0.35], 1.5, Math.PI * 0.25 + 0.12);
+    for (let k = 0; k < 8; k++) {
+      const a = (k / 8) * Math.PI * 2 + (rng() - 0.5) * 0.3;
+      const len = half * (0.36 + rng() * 0.28);
+      c.drawGlowSegment(
+        half + Math.cos(a) * 6,
+        half + Math.sin(a) * 6,
+        half + Math.cos(a) * len,
+        half + Math.sin(a) * len,
+        1.1,
+        3.2,
+        [1, 0.99, 0.9],
+        [1, 0.58, 0.08],
+        1.45,
+        0.15,
+      );
+    }
+  } else if (frameIdx === 1) {
+    // Rapid incandescent orange-gold plasma burst + razor kinetic spikes
+    c.splatGlow(half, half, size * 0.26, [1.0, 0.96, 0.78], 1.85, 1.9);
+    for (let k = 0; k < 12; k++) {
+      const a = (k / 12) * Math.PI * 2 + (rng() - 0.5) * 0.24;
+      const r0 = half * (0.28 + rng() * 0.16);
+      const r1 = half * (0.64 + rng() * 0.24);
+      c.drawGlowSegment(
+        half + Math.cos(a) * r0,
+        half + Math.sin(a) * r0,
+        half + Math.cos(a) * r1,
+        half + Math.sin(a) * r1,
+        1.0,
+        3.0,
+        [1, 0.98, 0.85],
+        [1, 0.5, 0.06],
+        1.35,
+        0.12,
+      );
+    }
+  } else if (frameIdx === 2 || frameIdx === 3) {
+    // Peak fireball white-hot heart + dynamic thermal rim darts
+    c.splatGlow(half, half, size * (frameIdx === 2 ? 0.22 : 0.18), [1.0, 0.95, 0.74], frameIdx === 2 ? 1.45 : 1.05, 2.0);
+    for (let k = 0; k < 10; k++) {
+      const a = rng() * Math.PI * 2;
+      const r0 = half * (0.56 + rng() * 0.14);
+      const r1 = half * (0.78 + rng() * 0.16);
+      c.drawGlowSegment(
+        half + Math.cos(a) * r0,
+        half + Math.sin(a) * r0,
+        half + Math.cos(a) * r1,
+        half + Math.sin(a) * r1,
+        0.8,
+        2.4,
+        [1, 0.96, 0.78],
+        [1, 0.44, 0.05],
+        1.1,
+        0.15,
+      );
+    }
+  } else {
+    // Frames 4-7: Flying glowing molten sparks & drifting orange-gold embers
+    const sparkCount = frameIdx <= 5 ? 16 : 20;
+    for (let k = 0; k < sparkCount; k++) {
+      const a = rng() * Math.PI * 2;
+      const rad = half * (0.34 + rng() * 0.56);
+      const px = half + Math.cos(a) * rad;
+      const py = half + Math.sin(a) * rad;
+      const fade = frameIdx === 7 ? 0.72 : 1.0;
+      if (k % 3 === 0) {
+        const len = 4 + rng() * 7;
+        c.drawGlowSegment(
+          px,
+          py,
+          px + Math.cos(a) * len,
+          py + Math.sin(a) * len,
+          0.65,
+          2.0,
+          [1, 0.95, 0.7],
+          [1, 0.42, 0.05],
+          (0.85 + rng() * 0.5) * fade,
+          0.2,
+        );
+      } else {
+        c.splatGlow(
+          px,
+          py,
+          1.8 + rng() * 2.8,
+          k % 2 === 0 ? [1.0, 0.88, 0.34] : [1.0, 0.46, 0.06],
+          (0.95 + rng() * 0.65) * fade,
+          2.0,
+        );
+      }
+    }
+  }
+
+  return c.toRgbaImage(0.32);
+}
+
+interface HeroPartSplitConfig {
+  waistV: number;
+  xSplit: (v: number) => number;
+  gunMaxV: number;
+  /** Optional custom legs clip (e.g. removes twin_gatling hanging right ammo-belt loop from legs) */
+  legsExtraMask?: (u: number, v: number) => number;
+  /** Optional custom upper shoulder bonus (e.g. keeps frostfire_twin ice pauldron cleanly on upper) */
+  upperShoulderExtra?: (v: number) => number;
+  /** Optional custom gun shoulder clip (e.g. avoids duplicating frostfire_twin ice pauldron on gun) */
+  gunExtraMask?: (u: number, v: number) => number;
+}
+
+const HERO_SPLIT_CONFIGS: Record<string, HeroPartSplitConfig> = {
+  hero_standard_rifle: {
+    waistV: 0.655,
+    xSplit: (v) => (v < 0.44 ? 0.615 : 0.615 + smoothstep(0.44, 0.64, v) * 0.08),
+    gunMaxV: 0.66,
+  },
+  hero_twin_gatling: {
+    waistV: 0.655,
+    xSplit: (v) => (v < 0.44 ? 0.565 : 0.565 + smoothstep(0.44, 0.64, v) * 0.145),
+    gunMaxV: 0.725,
+    // Keep hanging right ammo-belt loop off legs so it swings purely with the gatling
+    legsExtraMask: (u, v) => Math.max(smoothstep(0.62, 0.52, u), smoothstep(0.75, 0.81, v)),
+  },
+  hero_pulse_carbine: {
+    waistV: 0.655,
+    xSplit: (v) => (v < 0.45 ? 0.625 : 0.625 + smoothstep(0.45, 0.64, v) * 0.085),
+    gunMaxV: 0.655,
+  },
+  hero_frostfire_twin: {
+    waistV: 0.66,
+    xSplit: (v) =>
+      v < 0.25 ? 0.56 : v < 0.44 ? 0.618 : 0.618 + smoothstep(0.44, 0.62, v) * 0.18,
+    gunMaxV: 0.635,
+    // Keep the glowing right ice shoulder pauldron cleanly on upper and clip it from gun bottom
+    upperShoulderExtra: (v) => smoothstep(0.42, 0.5, v) * 0.085,
+    gunExtraMask: (u, v) => {
+      if (v < 0.44) return 1;
+      // Softly feather out the lower-inner ice pauldron pocket (u < 0.80, v > 0.48) on gun
+      const pauldronDist = Math.hypot((u - 0.72) / 0.14, (v - 0.55) / 0.1);
+      return smoothstep(0.72, 1.18, pauldronDist);
+    },
+  },
+};
+
+function renderAnchoredHeroPart(
+  src: RgbaImage,
+  outW: number,
+  outH: number,
+  scale: number,
+  srcRefX: number,
+  srcRefY: number,
+  dstRefX: number,
+  dstRefY: number,
+): RgbaImage {
+  const out = new Uint8Array(outW * outH * 4);
+  const offsets = [-0.25, 0.25];
+  const sample: [number, number, number, number] = [0, 0, 0, 0];
+
+  for (let y = 0; y < outH; y++) {
+    for (let x = 0; x < outW; x++) {
+      let accR = 0;
+      let accG = 0;
+      let accB = 0;
+      let accA = 0;
+      for (let oy = 0; oy < 2; oy++) {
+        for (let ox = 0; ox < 2; ox++) {
+          const sx = srcRefX + (x + 0.5 + offsets[ox]! - dstRefX) / scale;
+          const sy = srcRefY + (y + 0.5 + offsets[oy]! - dstRefY) / scale;
+          sampleBilinearPremul(src, sx, sy, sample);
+          const a = sample[3] / 255;
+          accR += sample[0] * a;
+          accG += sample[1] * a;
+          accB += sample[2] * a;
+          accA += a;
+        }
+      }
+      const avgA = accA * 0.25;
+      const o = (y * outW + x) * 4;
+      if (avgA <= 0.01) {
+        out[o] = 0;
+        out[o + 1] = 0;
+        out[o + 2] = 0;
+        out[o + 3] = 0;
+      } else {
+        out[o] = clampByte(accR / accA);
+        out[o + 1] = clampByte(accG / accA);
+        out[o + 2] = clampByte(accB / accA);
         out[o + 3] = clampByte(avgA * 255);
       }
     }
   }
   return { w: outW, h: outH, data: out };
+}
+
+function splitHeroParts(heroName: string, cutout: RgbaImage): AtlasEntrySpec[] {
+  const cfg = HERO_SPLIT_CONFIGS[heroName]!;
+  // Exact same scale as full 180×180 hero_<skin> so parts align pixel-for-pixel at neutral pose
+  const scale = Math.min((180 * 0.92) / cutout.w, (180 * 0.92) / cutout.h);
+
+  const maskCutout = (maskFn: (u: number, v: number) => number): RgbaImage => {
+    const out = new Uint8Array(cutout.data);
+    for (let y = 0; y < cutout.h; y++) {
+      const v = (y + 0.5) / cutout.h;
+      for (let x = 0; x < cutout.w; x++) {
+        const u = (x + 0.5) / cutout.w;
+        const m = Math.max(0, Math.min(1, maskFn(u, v)));
+        const o = (y * cutout.w + x) * 4;
+        out[o + 3] = clampByte(out[o + 3]! * m);
+      }
+    }
+    return { w: cutout.w, h: cutout.h, data: out };
+  };
+
+  const legsCut = maskCutout((u, v) => {
+    const base = smoothstep(cfg.waistV - 0.045, cfg.waistV + 0.015, v);
+    const extra = cfg.legsExtraMask ? Math.min(1, cfg.legsExtraMask(u, v)) : 1;
+    return base * extra;
+  });
+
+  const upperCut = maskCutout((u, v) => {
+    const waistMask = smoothstep(cfg.waistV + 0.035, cfg.waistV - 0.015, v);
+    const sx = cfg.xSplit(v);
+    const shoulderBonus = cfg.upperShoulderExtra
+      ? cfg.upperShoulderExtra(v)
+      : smoothstep(0.42, 0.52, v) * 0.04;
+    const feather = v < 0.44 ? 0.018 : 0.038;
+    const bodySide =
+      v > cfg.gunMaxV + 0.02
+        ? 1
+        : smoothstep(sx + shoulderBonus + feather, sx + shoulderBonus - feather, u);
+    return waistMask * bodySide;
+  });
+
+  const gunCut = maskCutout((u, v) => {
+    const bottomMask = smoothstep(cfg.gunMaxV + 0.025, cfg.gunMaxV - 0.03, v);
+    const sx = cfg.xSplit(v);
+    const feather = v < 0.44 ? 0.016 : 0.042;
+    const gunSide = smoothstep(sx - feather, sx + feather, u);
+    const extra = cfg.gunExtraMask ? cfg.gunExtraMask(u, v) : 1;
+    return bottomMask * gunSide * extra;
+  });
+
+  // Exact alignment to HeroRig's 180×180 canonical bone hierarchy:
+  //   root = hero_<skin> anchor (0.5, 0.56) -> pixel (90.0, 100.8) in 180×180 space
+  //   legs bone = root + (0, +14)           -> pixel (90.0, 114.8)
+  //   torso bone = root + (0, 0)            -> pixel (90.0, 100.8)
+  //   gun bone = torso + (+22, -16)         -> pixel (112.0, 84.8)
+  const srcXFor180 = (px180: number) => cutout.w * 0.5 + (px180 - 90) / scale;
+  const srcYFor180 = (py180: number) => cutout.h * 0.5 + (py180 - 90) / scale;
+
+  return [
+    {
+      name: `${heroName}_legs`,
+      w: 128,
+      h: 80,
+      image: renderAnchoredHeroPart(
+        legsCut,
+        128,
+        80,
+        scale,
+        srcXFor180(90.0),
+        srcYFor180(114.8),
+        128 * 0.5,
+        80 * 0.15,
+      ),
+      anchor: { x: 0.5, y: 0.15 },
+    },
+    {
+      name: `${heroName}_upper`,
+      w: 136,
+      h: 124,
+      image: renderAnchoredHeroPart(
+        upperCut,
+        136,
+        124,
+        scale,
+        srcXFor180(90.0),
+        srcYFor180(100.8),
+        136 * 0.5,
+        124 * 0.7,
+      ),
+      anchor: { x: 0.5, y: 0.7 },
+    },
+    {
+      name: `${heroName}_gun`,
+      w: 96,
+      h: 132,
+      image: renderAnchoredHeroPart(
+        gunCut,
+        96,
+        132,
+        scale,
+        srcXFor180(112.0),
+        srcYFor180(84.8),
+        96 * 0.42,
+        132 * 0.68,
+      ),
+      anchor: { x: 0.42, y: 0.68 },
+    },
+  ];
 }
 
 // ============================================================================
@@ -2097,45 +2609,54 @@ function renderFractalArc(w: number, h: number, seed: number): RgbaImage {
 }
 
 // ----------------------------------------------------------------------------
-// 4B. Sky-Falling Vertical EMP Lightning Pillar (120×340, 3 forks + ground ring)
+// 4B. 4-Frame Sky-Falling Vertical EMP Lightning Pillar (112×320, 4 distinct topologies + decay)
 // ----------------------------------------------------------------------------
-function renderEmpPillar(w: number, h: number, seed: number): RgbaImage {
+function renderEmpPillarFrame(w: number, h: number, frameIdx: number): RgbaImage {
+  const seeds = [887, 1153, 1499, 1877];
+  const seed = seeds[frameIdx % seeds.length]!;
   const c = new HdrCanvas(w, h);
-  const rng = makeRng(seed * 7919 + 43);
+  const rng = makeRng(seed * 7919 + 43 + frameIdx * 317);
   const cx = w * 0.5;
-  const impactY = Math.round(h * 0.906); // ~308px (anchor { x: 0.5, y: 0.91 })
+  const impactY = Math.round(h * 0.906); // anchor { x: 0.5, y: 0.91 }
 
-  // 1. Subtle narrow vertical ionized ozone shimmer hugging the bolt axis (never fills box edges!)
+  // Electric current intensity & bolt width envelope across the 4-frame discharge lifecycle
+  const intensityScale = [1.14, 1.0, 0.82, 0.58][frameIdx]!;
+  const widthScale = [1.12, 0.98, 0.8, 0.6][frameIdx]!;
+  const ringExpand = [0.88, 1.0, 1.06, 1.12][frameIdx]!;
+
+  // 1. Subtle vertical ionized ozone shimmer hugging the bolt axis
   for (let y = 0; y < h; y++) {
     const v = (y + 0.5) / impactY;
     const topFade = smoothstep(0.0, 0.08, v);
     const botFade = smoothstep(1.08, 0.9, v);
     const vEnv = topFade * botFade;
     if (vEnv <= 0.002) continue;
-    const colW = w * (0.095 + 0.045 * Math.min(1, v));
+    const colW = w * (0.09 + 0.042 * Math.min(1, v)) * widthScale;
     for (let x = 0; x < w; x++) {
       const dx = x + 0.5 - cx;
       const edgeX = smoothstep(w * 0.5, w * 0.28, Math.abs(dx));
       if (edgeX <= 0.002) continue;
-      const plasma = 0.65 + 0.7 * ridgedFbm2D(x * 0.1 + 1.3, y * 0.055, seed + 19, 3);
+      const plasma = 0.65 + 0.7 * ridgedFbm2D(x * 0.1 + 1.3 + frameIdx * 2.1, y * 0.055, seed + 19, 3);
       const sheath = Math.exp(-(dx * dx) / (2 * colW * colW)) * vEnv * plasma * edgeX;
       if (sheath > 0.006) {
-        c.addLight(x, y, 0.46, 0.16, 1.0, sheath * 0.3);
-        c.addLight(x, y, 0.18, 0.72, 1.0, sheath * 0.18);
+        c.addLight(x, y, 0.48, 0.16, 1.0, sheath * 0.3 * intensityScale);
+        c.addLight(x, y, 0.18, 0.72, 1.0, sheath * 0.18 * intensityScale);
       }
     }
   }
 
-  // 2. Main high-voltage vertical fractal lightning bolt with bold iconic zigzags
-  // Construct 5 crisp macro zigzag keyframes from sky to ground, then subdivide fractally
-  const macroPts: Array<{ x: number; y: number }> = [
-    { x: cx + 2, y: 6 },
-    { x: cx - 16, y: Math.round(impactY * 0.23) },
-    { x: cx + 19, y: Math.round(impactY * 0.44) },
-    { x: cx - 15, y: Math.round(impactY * 0.66) },
-    { x: cx + 10, y: Math.round(impactY * 0.84) },
-    { x: cx, y: impactY },
+  // 2. Four distinct macro zigzag lightning trunk geometries
+  const macroTemplates: ReadonlyArray<ReadonlyArray<readonly [number, number]>> = [
+    [[2, 0.02], [-15, 0.23], [18, 0.44], [-14, 0.66], [9, 0.84], [0, 1.0]],
+    [[-3, 0.02], [17, 0.21], [-16, 0.46], [15, 0.68], [-8, 0.85], [0, 1.0]],
+    [[5, 0.02], [-11, 0.19], [14, 0.38], [-19, 0.58], [13, 0.78], [0, 1.0]],
+    [[-4, 0.02], [12, 0.26], [-13, 0.5], [10, 0.72], [-6, 0.87], [0, 1.0]],
   ];
+  const macroPts = macroTemplates[frameIdx % macroTemplates.length]!.map(([dx, fy]) => ({
+    x: cx + dx,
+    y: fy <= 0.03 ? 6 : Math.round(impactY * fy),
+  }));
+
   const mainPts: Array<{ x: number; y: number }> = [macroPts[0]!];
   for (let s = 0; s < macroPts.length - 1; s++) {
     const seg = generateFractalPolyline(
@@ -2144,12 +2665,12 @@ function renderEmpPillar(w: number, h: number, seed: number): RgbaImage {
       macroPts[s + 1]!.x,
       macroPts[s + 1]!.y,
       4,
-      0.28,
+      0.28 + frameIdx * 0.02,
       rng,
     );
     for (let k = 1; k < seg.length; k++) {
       const pt = seg[k]!;
-      pt.x = Math.max(18, Math.min(w - 18, pt.x));
+      pt.x = Math.max(16, Math.min(w - 16, pt.x));
       mainPts.push(pt);
     }
   }
@@ -2159,33 +2680,86 @@ function renderEmpPillar(w: number, h: number, seed: number): RgbaImage {
   for (let i = 0; i < mainPts.length - 1; i++) {
     const a = mainPts[i]!;
     const b = mainPts[i + 1]!;
-    // Tight vivid violet plasma aura (crisp silhouette!)
-    c.drawGlowSegment(a.x, a.y, b.x, b.y, 2.2, 9.8, [0.58, 0.36, 1.0], [0.56, 0.16, 1.0], 0.78, 1.0, seed + 7);
-    // Razor electric cyan-blue jacket
-    c.drawGlowSegment(a.x, a.y, b.x, b.y, 1.65, 4.4, [0.8, 0.96, 1.0], [0.22, 0.8, 1.0], 1.5, 1.0, 0);
-    // Blinding razor white-hot inner bolt
-    c.drawGlowSegment(a.x, a.y, b.x, b.y, 1.15, 2.1, [1.0, 1.0, 1.0], [0.76, 0.95, 1.0], 2.75, 1.0, 0);
+    c.drawGlowSegment(
+      a.x,
+      a.y,
+      b.x,
+      b.y,
+      2.1 * widthScale,
+      9.2 * widthScale,
+      [0.58, 0.34, 1.0],
+      [0.56, 0.16, 1.0],
+      0.78 * intensityScale,
+      1.0,
+      seed + 7,
+    );
+    c.drawGlowSegment(
+      a.x,
+      a.y,
+      b.x,
+      b.y,
+      1.55 * widthScale,
+      4.2 * widthScale,
+      [0.8, 0.96, 1.0],
+      [0.22, 0.8, 1.0],
+      1.45 * intensityScale,
+      1.0,
+      0,
+    );
+    c.drawGlowSegment(
+      a.x,
+      a.y,
+      b.x,
+      b.y,
+      1.1 * widthScale,
+      2.0 * widthScale,
+      [1.0, 1.0, 1.0],
+      [0.76, 0.95, 1.0],
+      2.65 * intensityScale,
+      1.0,
+      0,
+    );
   }
 
-  // Secondary thinner crackling plasma braid twisting down the main bolt
-  const braidPts = generateFractalPolyline(cx - 8, 14, cx + 2, impactY - 6, 5, 0.36, rng);
-  for (let i = 0; i < braidPts.length; i++) {
-    const t = i / (braidPts.length - 1);
-    braidPts[i]!.x = cx + (braidPts[i]!.x - cx) * (0.25 + 0.75 * Math.sin(t * Math.PI));
-    braidPts[i]!.x = Math.max(18, Math.min(w - 18, braidPts[i]!.x));
-  }
-  for (let i = 0; i < braidPts.length - 1; i++) {
-    const a = braidPts[i]!;
-    const b = braidPts[i + 1]!;
-    c.drawGlowSegment(a.x, a.y, b.x, b.y, 0.85, 3.2, [0.96, 0.98, 1.0], [0.46, 0.62, 1.0], 1.2, 1.0);
+  // Secondary crackling plasma braid on active frames 0..2
+  if (frameIdx <= 2) {
+    const sign = frameIdx % 2 === 0 ? -1 : 1;
+    const braidPts = generateFractalPolyline(cx + sign * 8, 14, cx - sign * 2, impactY - 6, 5, 0.36, rng);
+    for (let i = 0; i < braidPts.length; i++) {
+      const t = i / (braidPts.length - 1);
+      braidPts[i]!.x = cx + (braidPts[i]!.x - cx) * (0.25 + 0.75 * Math.sin(t * Math.PI));
+      braidPts[i]!.x = Math.max(16, Math.min(w - 16, braidPts[i]!.x));
+    }
+    for (let i = 0; i < braidPts.length - 1; i++) {
+      const a = braidPts[i]!;
+      const b = braidPts[i + 1]!;
+      c.drawGlowSegment(a.x, a.y, b.x, b.y, 0.8 * widthScale, 3.0 * widthScale, [0.96, 0.98, 1.0], [0.46, 0.62, 1.0], 1.15 * intensityScale, 1.0);
+    }
   }
 
-  // 3. Three unmistakable crisp branching fractal forks snapping out into open air
-  const branchSpecs = [
-    { frac: 0.22, endX: 11, endY: 136 },
-    { frac: 0.45, endX: w - 10, endY: 214 },
-    { frac: 0.67, endX: 13, endY: 268 },
+  // 3. Unique branching fractal fork layouts per frame
+  const branchSets = [
+    [
+      { frac: 0.22, endX: 10, endY: Math.round(h * 0.4) },
+      { frac: 0.45, endX: w - 10, endY: Math.round(h * 0.63) },
+      { frac: 0.67, endX: 12, endY: Math.round(h * 0.79) },
+    ],
+    [
+      { frac: 0.2, endX: w - 11, endY: Math.round(h * 0.38) },
+      { frac: 0.48, endX: 10, endY: Math.round(h * 0.65) },
+      { frac: 0.71, endX: w - 12, endY: Math.round(h * 0.81) },
+    ],
+    [
+      { frac: 0.28, endX: 11, endY: Math.round(h * 0.48) },
+      { frac: 0.52, endX: w - 10, endY: Math.round(h * 0.7) },
+      { frac: 0.64, endX: 14, endY: Math.round(h * 0.8) },
+    ],
+    [
+      { frac: 0.34, endX: w - 16, endY: Math.round(h * 0.56) },
+      { frac: 0.62, endX: 16, endY: Math.round(h * 0.76) },
+    ],
   ];
+  const branchSpecs = branchSets[frameIdx % branchSets.length]!;
   for (let bIdx = 0; bIdx < branchSpecs.length; bIdx++) {
     const spec = branchSpecs[bIdx]!;
     const rootIdx = Math.min(mainPts.length - 4, Math.max(3, Math.floor(spec.frac * mainPts.length)));
@@ -2193,7 +2767,7 @@ function renderEmpPillar(w: number, h: number, seed: number): RgbaImage {
     const pts = generateFractalPolyline(root.x, root.y, spec.endX, spec.endY, 4, 0.34, rng);
     for (let i = 0; i < pts.length - 1; i++) {
       const bt = i / (pts.length - 1);
-      const fade = 1 - bt * 0.7;
+      const fade = (1 - bt * 0.7) * intensityScale;
       const a = pts[i]!;
       const b = pts[i + 1]!;
       c.drawGlowSegment(
@@ -2201,75 +2775,88 @@ function renderEmpPillar(w: number, h: number, seed: number): RgbaImage {
         a.y,
         b.x,
         b.y,
-        0.95 * fade,
-        4.0 * fade,
+        0.92 * widthScale * (1 - bt * 0.55),
+        3.8 * widthScale * (1 - bt * 0.55),
         [1.0, 1.0, 1.0],
         bIdx === 1 ? [0.24, 0.82, 1.0] : [0.64, 0.3, 1.0],
-        1.65 * fade,
+        1.6 * fade,
         0.62,
       );
     }
-    c.splatGlow(root.x, root.y, 8, [0.92, 0.97, 1.0], 1.4, 2.1);
+    c.splatGlow(root.x, root.y, 7.5 * widthScale, [0.92, 0.97, 1.0], 1.3 * intensityScale, 2.1);
 
-    // Fine crackling sub-twig on middle right fork
-    if (bIdx === 1 && pts.length > 6) {
+    if (bIdx === 1 && frameIdx <= 2 && pts.length > 6) {
       const subRoot = pts[5]!;
-      const twigPts = generateFractalPolyline(subRoot.x, subRoot.y, w - 24, subRoot.y + 42, 2, 0.34, rng);
+      const dirX = spec.endX > cx ? 1 : -1;
+      const twigPts = generateFractalPolyline(
+        subRoot.x,
+        subRoot.y,
+        Math.max(12, Math.min(w - 12, subRoot.x + dirX * 16)),
+        Math.min(impactY - 8, subRoot.y + 38),
+        2,
+        0.34,
+        rng,
+      );
       for (let i = 0; i < twigPts.length - 1; i++) {
         c.drawGlowSegment(
           twigPts[i]!.x,
           twigPts[i]!.y,
           twigPts[i + 1]!.x,
           twigPts[i + 1]!.y,
-          0.65,
-          2.4,
+          0.62 * widthScale,
+          2.3 * widthScale,
           [1, 1, 1],
           [0.36, 0.82, 1],
-          1.15,
+          1.1 * intensityScale,
           0.45,
         );
       }
     }
   }
 
-  // 4. Crisp high-voltage perspective ground shock ring + crawling ground discharges
-  const rx = w * 0.43;
-  const ry = 17.5;
-  for (let y = Math.max(0, impactY - 32); y < h; y++) {
+  // 4. Perspective ground shock ring + crawling ground discharges
+  const rx = Math.min(w * 0.45, w * 0.41 * ringExpand);
+  const ry = Math.min(19.5, 16.5 * ringExpand);
+  for (let y = Math.max(0, impactY - 30); y < h; y++) {
     const ny = (y + 0.5 - impactY) / ry;
     for (let x = 0; x < w; x++) {
       const nx = (x + 0.5 - cx) / rx;
       const r = Math.hypot(nx, ny);
-      if (r > 1.32) continue;
+      if (r > 1.3) continue;
       const ang = Math.atan2(ny, nx);
-      const crackle = ridgedFbm2D(Math.cos(ang) * 4.2 + 1.4, Math.sin(ang) * 4.2 - 0.7, seed + 83, 3);
+      const crackle = ridgedFbm2D(Math.cos(ang) * 4.2 + 1.4 + frameIdx, Math.sin(ang) * 4.2 - 0.7, seed + 83, 3);
       const outerRing = Math.exp(-Math.pow((r - 0.94) / 0.11, 2)) * (0.76 + 0.65 * crackle);
-      const innerRing = Math.exp(-Math.pow((r - 0.55) / 0.1, 2)) * (0.65 + 0.55 * crackle);
-      const pool = Math.exp(-Math.pow(r / 0.62, 2));
+      const innerRing = Math.exp(-Math.pow((r - 0.55) / 0.1, 2)) * (0.65 + 0.55 * crackle) * (frameIdx < 3 ? 1 : 0.45);
+      const pool = Math.exp(-Math.pow(r / 0.62, 2)) * intensityScale;
 
-      c.addLight(x, y, 0.58, 0.2, 1.0, outerRing * 1.1 + pool * 0.68);
-      c.addLight(x, y, 0.24, 0.84, 1.0, outerRing * 1.05 + innerRing * 1.4 + pool * 0.65);
-      c.addLight(x, y, 1.0, 1.0, 1.0, outerRing * 0.45 + innerRing * 1.35 + Math.exp(-Math.pow(r / 0.28, 2)) * 2.3);
+      c.addLight(x, y, 0.58, 0.2, 1.0, (outerRing * 1.1 + pool * 0.65) * intensityScale);
+      c.addLight(x, y, 0.24, 0.84, 1.0, (outerRing * 1.05 + innerRing * 1.4 + pool * 0.6) * intensityScale);
+      c.addLight(x, y, 1.0, 1.0, 1.0, (outerRing * 0.45 + innerRing * 1.3 + Math.exp(-Math.pow(r / 0.28, 2)) * 2.2) * intensityScale);
     }
   }
 
-  // 5 jagged ground arcs racing across the shock ring
-  const groundAngles = [0.16, 0.88, 2.25, Math.PI - 0.16, Math.PI + 0.58];
-  for (const ga of groundAngles) {
-    const gx = cx + Math.cos(ga) * rx * 0.96;
-    const gy = impactY + Math.sin(ga) * ry * 0.92;
+  // Crawling ground arcs radiating along the shock ring
+  const groundAngles = [
+    0.18 + frameIdx * 0.22,
+    0.92 + frameIdx * 0.19,
+    2.22 + frameIdx * 0.25,
+    Math.PI - 0.2 + frameIdx * 0.15,
+    Math.PI + 0.62 + frameIdx * 0.2,
+  ];
+  for (let gi = 0; gi < (frameIdx === 3 ? 3 : 5); gi++) {
+    const ga = groundAngles[gi]!;
+    const gx = cx + Math.cos(ga) * rx * 0.95;
+    const gy = impactY + Math.sin(ga) * ry * 0.9;
     const gPts = generateFractalPolyline(cx, impactY, gx, gy, 3, 0.32, rng);
     for (let i = 0; i < gPts.length - 1; i++) {
-      const fade = 1 - (i / gPts.length) * 0.48;
-      c.drawGlowSegment(gPts[i]!.x, gPts[i]!.y, gPts[i + 1]!.x, gPts[i + 1]!.y, 0.9 * fade, 3.2 * fade, [1, 1, 1], [0.35, 0.82, 1], 1.55 * fade, 0.55);
+      const fade = (1 - (i / gPts.length) * 0.48) * intensityScale;
+      c.drawGlowSegment(gPts[i]!.x, gPts[i]!.y, gPts[i + 1]!.x, gPts[i + 1]!.y, 0.88 * fade, 3.0 * fade, [1, 1, 1], [0.35, 0.82, 1], 1.5 * fade, 0.55);
     }
   }
 
-  // Blinding star glint right at the strike epicenter
-  c.splatStarGlint(cx, impactY, 24, [0.96, 0.99, 1.0], 2.25, 0);
-  c.splatGlow(cx, impactY, 17, [0.76, 0.9, 1.0], 1.75, 2.2);
+  c.splatStarGlint(cx, impactY, 22 * widthScale, [0.96, 0.99, 1.0], 2.2 * intensityScale, frameIdx * 0.2);
+  c.splatGlow(cx, impactY, 16 * widthScale, [0.76, 0.9, 1.0], 1.7 * intensityScale, 2.2);
 
-  // Clean border feather so zero rectangular edges ever appear
   for (let y = 0; y < h; y++) {
     const vy = smoothstep(0, 6, y) * smoothstep(h - 1, h - 7, y);
     for (let x = 0; x < w; x++) {
@@ -2284,6 +2871,264 @@ function renderEmpPillar(w: number, h: number, seed: number): RgbaImage {
     }
   }
   return c.toRgbaImage(0.36);
+}
+
+// ----------------------------------------------------------------------------
+// 4C. 4-Frame Crystalline Ice Shatter Burst (144×144: erupt -> bloom -> crack -> shatter)
+// ----------------------------------------------------------------------------
+function drawFacetedIcePrism(
+  c: HdrCanvas,
+  baseX: number,
+  baseY: number,
+  ang: number,
+  len: number,
+  halfW: number,
+  opacity: number,
+): void {
+  const ca = Math.cos(ang);
+  const sa = Math.sin(ang);
+  const px = -sa;
+  const py = ca;
+  const tipX = baseX + ca * len;
+  const tipY = baseY + sa * len;
+
+  const minX = Math.max(0, Math.floor(Math.min(tipX, baseX) - halfW - 3));
+  const maxX = Math.min(c.w - 1, Math.ceil(Math.max(tipX, baseX) + halfW + 3));
+  const minY = Math.max(0, Math.floor(Math.min(tipY, baseY) - halfW - 3));
+  const maxY = Math.min(c.h - 1, Math.ceil(Math.max(tipY, baseY) + halfW + 3));
+
+  for (let y = minY; y <= maxY; y++) {
+    for (let x = minX; x <= maxX; x++) {
+      const dx = x + 0.5 - baseX;
+      const dy = y + 0.5 - baseY;
+      const u = (dx * ca + dy * sa) / Math.max(1, len);
+      const v = (dx * px + dy * py) / Math.max(1, halfW);
+      if (u < -0.15 || u > 1.04) continue;
+      const maxV = u < 0.24 ? smoothstep(-0.15, 0.24, u) : Math.max(0, 1 - (u - 0.24) / 0.76);
+      const absV = Math.abs(v);
+      const edgeDist = (maxV - absV) * halfW;
+      if (edgeDist <= -0.8) continue;
+      const cov = smoothstep(-0.8, 0.9, edgeDist) * opacity;
+      const isLit = v < 0;
+      const col: Rgb = isLit ? [0.62, 0.92, 1.0] : [0.08, 0.52, 0.88];
+      c.overBase(x, y, col[0], col[1], col[2], cov * 0.88);
+      const ridge = Math.exp(-Math.pow((absV * halfW) / 1.35, 2)) * cov * (0.55 + 0.55 * u);
+      const rim = Math.exp(-Math.pow(Math.max(0, edgeDist) / 1.5, 2)) * cov;
+      c.addLight(x, y, 0.88, 0.98, 1.0, ridge * 1.15 + rim * 0.9 + (isLit ? cov * 0.22 : 0));
+    }
+  }
+}
+
+function renderIceBurstFrame(size: number, frameIdx: number): RgbaImage {
+  const c = new HdrCanvas(size, size);
+  const half = size * 0.5;
+  const rng = makeRng(6217 + frameIdx * 1049);
+
+  // Soft arctic frost vapor & pressure shock ring tailored per stage
+  for (let y = 0; y < size; y++) {
+    const ny = (y + 0.5 - half) / half;
+    for (let x = 0; x < size; x++) {
+      const nx = (x + 0.5 - half) / half;
+      const r = Math.hypot(nx, ny);
+      if (r >= 0.98) continue;
+
+      const vapor = warpedFbm2D(nx * 3.4 + frameIdx * 0.8, ny * 3.4 - frameIdx * 0.5, 6287 + frameIdx * 23, 0.95, 3);
+      if (frameIdx === 0) {
+        // Sudden compression frost ring + blinding core flash
+        const ring = Math.exp(-Math.pow((r - 0.44) / 0.08, 2));
+        const core = Math.exp(-Math.pow(r / 0.26, 2));
+        c.addLight(x, y, 0.35, 0.88, 1.0, ring * 1.25 + core * 0.8);
+        c.addLight(x, y, 0.95, 0.99, 1.0, core * 2.1 + ring * 0.55);
+      } else if (frameIdx === 1) {
+        // Lush frozen aura halo behind full ice blossom
+        const halo = Math.exp(-Math.pow(r / 0.62, 2)) * (0.65 + 0.55 * vapor) * smoothstep(0.96, 0.58, r);
+        c.overBase(x, y, 0.08, 0.46, 0.82, halo * 0.42);
+        c.addLight(x, y, 0.42, 0.88, 1.0, halo * 0.85);
+        c.addLight(x, y, 0.96, 0.99, 1.0, Math.exp(-Math.pow(r / 0.22, 2)) * 1.65);
+      } else if (frameIdx === 2) {
+        // Expanding frost shockwave ring + misty fracture veil
+        const ring = Math.exp(-Math.pow((r - 0.72) / 0.1, 2)) * (0.7 + 0.5 * vapor);
+        const mist = smoothstep(0.95, 0.3, r) * vapor * 0.52;
+        c.overBase(x, y, 0.14, 0.56, 0.88, mist * 0.36);
+        c.addLight(x, y, 0.45, 0.9, 1.0, ring * 1.15 + mist * 0.45);
+      } else {
+        // Dissipating outer cold vapor wisps
+        const wisp = smoothstep(0.97, 0.45, r) * smoothstep(0.18, 0.56, r) * Math.pow(vapor, 1.5);
+        c.overBase(x, y, 0.22, 0.64, 0.92, wisp * 0.28);
+        c.addLight(x, y, 0.55, 0.92, 1.0, wisp * 0.42);
+      }
+    }
+  }
+
+  if (frameIdx === 0) {
+    // Frame 0: 7 sharp crystal needles erupting outward from blinding epicenter
+    for (let k = 0; k < 7; k++) {
+      const a = (k / 7) * Math.PI * 2 + 0.18 + (rng() - 0.5) * 0.2;
+      const len = half * (0.34 + (k % 2 === 0 ? 0.18 : 0.08));
+      drawFacetedIcePrism(c, half + Math.cos(a) * 5, half + Math.sin(a) * 5, a, len, 5.8 + (k % 2) * 2.2, 0.96);
+    }
+    c.splatStarGlint(half, half, size * 0.34, [0.96, 0.99, 1.0], 2.2, 0.3);
+  } else if (frameIdx === 1) {
+    // Frame 1: Full dramatic 10-spike polyhedral glacial ice blossom
+    for (let k = 0; k < 10; k++) {
+      const a = (k / 10) * Math.PI * 2 + 0.12 + (rng() - 0.5) * 0.12;
+      const major = k % 2 === 0;
+      const len = half * (major ? 0.78 : 0.54);
+      const hw = major ? 10.5 : 7.2;
+      drawFacetedIcePrism(c, half + Math.cos(a) * 4, half + Math.sin(a) * 4, a, len, hw, 0.98);
+      if (major) {
+        c.splatStarGlint(
+          half + Math.cos(a) * (len + 4),
+          half + Math.sin(a) * (len + 4),
+          8.5,
+          [0.95, 0.99, 1.0],
+          1.35,
+          a,
+        );
+      }
+    }
+    c.splatStarGlint(half, half, size * 0.28, [0.98, 1.0, 1.0], 1.9, 0);
+  } else if (frameIdx === 2) {
+    // Frame 2: Cracked / fractured blossom splitting apart with blazing cyan fault cracks
+    for (let k = 0; k < 9; k++) {
+      const a = (k / 9) * Math.PI * 2 + 0.24 + (rng() - 0.5) * 0.14;
+      const gap = half * (0.24 + rng() * 0.12);
+      const len = half * (0.44 + (k % 2) * 0.14);
+      const hw = 7.2 + (k % 2) * 2.6;
+      const bx = half + Math.cos(a) * gap;
+      const by = half + Math.sin(a) * gap;
+      drawFacetedIcePrism(c, bx, by, a + (rng() - 0.5) * 0.22, len, hw, 0.92);
+      // Glowing fracture crack from center out to detached crystal
+      const crackPts = generateFractalPolyline(half, half, bx + Math.cos(a) * 14, by + Math.sin(a) * 14, 2, 0.3, rng);
+      for (let i = 0; i < crackPts.length - 1; i++) {
+        c.drawGlowSegment(crackPts[i]!.x, crackPts[i]!.y, crackPts[i + 1]!.x, crackPts[i + 1]!.y, 0.85, 2.8, [1, 1, 1], [0.35, 0.86, 1], 1.35);
+      }
+    }
+    for (let i = 0; i < 8; i++) {
+      const a = rng() * Math.PI * 2;
+      const rad = half * (0.55 + rng() * 0.34);
+      c.splatStarGlint(half + Math.cos(a) * rad, half + Math.sin(a) * rad, 6.0, [0.92, 0.99, 1.0], 1.15, rng() * Math.PI);
+    }
+  } else {
+    // Frame 3: 14 flying faceted ice crystal shards dispersing near perimeter + diamond glints
+    for (let k = 0; k < 14; k++) {
+      const a = (k / 14) * Math.PI * 2 + (rng() - 0.5) * 0.28;
+      const rad = half * (0.48 + rng() * 0.32);
+      const len = 10 + rng() * 14;
+      const hw = 3.2 + rng() * 3.4;
+      const spin = a + (rng() - 0.5) * 1.1;
+      const bx = half + Math.cos(a) * rad;
+      const by = half + Math.sin(a) * rad;
+      drawFacetedIcePrism(c, bx, by, spin, len, hw, 0.78);
+      if (k % 2 === 0) {
+        c.splatStarGlint(bx + Math.cos(spin) * len * 0.6, by + Math.sin(spin) * len * 0.6, 5.2, [0.94, 0.99, 1.0], 1.1, spin);
+      }
+    }
+  }
+
+  return c.toRgbaImage(0.32);
+}
+
+// ----------------------------------------------------------------------------
+// 4D. Core Companion Pet Rig Parts: Perspective Energy Ring (96×96) & Golden Hex Buckler (40×52)
+// ----------------------------------------------------------------------------
+function renderPetRing(size: number): RgbaImage {
+  const c = new HdrCanvas(size, size);
+  const half = size * 0.5;
+  const rx = half * 0.86;
+  const ry = half * 0.44; // 3/4 perspective orbital tilt
+
+  for (let y = 0; y < size; y++) {
+    const dy = (y + 0.5 - half) / ry;
+    for (let x = 0; x < size; x++) {
+      const dx = (x + 0.5 - half) / rx;
+      const r = Math.hypot(dx, dy);
+      if (r < 0.42 || r > 1.24) continue;
+
+      const ang = Math.atan2(dy, dx);
+      // Perspective front-depth boost (bottom arc slightly brighter & thicker than back arc)
+      const depth = 0.76 + 0.28 * Math.sin(ang);
+      const outerRail = Math.exp(-Math.pow((r - 0.96) / 0.068, 2));
+      const innerRail = Math.exp(-Math.pow((r - 0.78) / 0.048, 2));
+      const segTicks =
+        Math.exp(-Math.pow((r - 0.87) / 0.075, 2)) *
+        smoothstep(0.15, 0.65, Math.cos(ang * 12));
+      const softHalo = Math.exp(-Math.pow((r - 0.92) / 0.16, 2)) * 0.48;
+
+      const energy = (outerRail * 1.45 + innerRail * 0.82 + segTicks * 0.62 + softHalo) * depth;
+      if (energy > 0.008) {
+        // Neutral luminous cyan-white base so CorePetRig can tint cleanly per element (fire/ice/emp/gold)
+        c.addLight(x, y, 0.78, 0.95, 1.0, energy * 0.95);
+        c.addLight(x, y, 1.0, 1.0, 1.0, (outerRail * 1.1 + innerRail * 0.45) * depth);
+      }
+    }
+  }
+
+  // 4 glowing orbital rune nodes spaced cleanly around the ring
+  for (let k = 0; k < 4; k++) {
+    const a = (k / 4) * Math.PI * 2 + Math.PI * 0.25;
+    const nx = half + Math.cos(a) * rx * 0.96;
+    const ny = half + Math.sin(a) * ry * 0.96;
+    c.splatStarGlint(nx, ny, 7.5, [1.0, 1.0, 1.0], 1.55, a * 0.5);
+    c.splatGlow(nx, ny, 6.0, [0.85, 0.97, 1.0], 1.25, 2.0);
+  }
+  return c.toRgbaImage(0.32);
+}
+
+function renderPetBuckler(w: number, h: number): RgbaImage {
+  const c = new HdrCanvas(w, h);
+  const cx = w * 0.5;
+  const cy = h * 0.5;
+  const rx = w * 0.41;
+  const ry = h * 0.43;
+  const sqrt3Half = Math.sqrt(3) * 0.5;
+
+  // Elongated vertical hexagonal Aegis energy shield SDF
+  for (let y = 0; y < h; y++) {
+    const ny = (y + 0.5 - cy) / ry;
+    for (let x = 0; x < w; x++) {
+      const nx = (x + 0.5 - cx) / rx;
+      const ax = Math.abs(nx);
+      const ay = Math.abs(ny);
+      // Pointy-top hexagon SDF (exact flat sides on left/right, peaked crown & base)
+      const hexDist = Math.max(ax, ax * 0.5 + ay * sqrt3Half);
+      if (hexDist > 1.22) continue;
+
+      // Outer golden holographic halo
+      const halo = Math.exp(-Math.pow((hexDist - 0.94) / 0.14, 2)) * 0.72;
+      if (halo > 0.01) {
+        c.addLight(x, y, 1.0, 0.72, 0.16, halo);
+      }
+
+      if (hexDist <= 1.03) {
+        const cov = smoothstep(1.03, 0.93, hexDist);
+        const isRim = hexDist > 0.8;
+        const innerPattern =
+          hexDist <= 0.8
+            ? 0.5 + 0.5 * Math.cos((nx * 5.0 + ny * 3.5) * Math.PI) * Math.cos((nx * 5.0 - ny * 3.5) * Math.PI)
+            : 0;
+        const spec = Math.exp(-Math.pow(Math.hypot(nx + 0.32, ny + 0.36) / 0.48, 2));
+
+        if (isRim) {
+          // Beveled gilded gold metallic frame
+          const rimLit = 0.55 + 0.45 * (-nx * 0.45 - ny * 0.55 + 0.5);
+          c.overBase(x, y, 0.95 * rimLit, 0.72 * rimLit, 0.18 * rimLit, cov * 0.96);
+          const rimCrest = Math.exp(-Math.pow((hexDist - 0.91) / 0.055, 2)) * cov;
+          c.addLight(x, y, 1.0, 0.94, 0.55, rimCrest * 1.45 + spec * cov * 0.55);
+        } else {
+          // Translucent amber-gold hexagonal energy field with central crest & bevel highlight
+          const fresnel = Math.pow(hexDist / 0.8, 2.0);
+          const centerCrest = Math.exp(-Math.pow(Math.hypot(nx, ny) / 0.28, 2));
+          c.overBase(x, y, 0.52, 0.3, 0.04, cov * (0.42 + 0.34 * fresnel));
+          c.addLight(x, y, 1.0, 0.76, 0.18, cov * (0.55 + 0.75 * fresnel + innerPattern * 0.25));
+          c.addLight(x, y, 1.0, 0.97, 0.72, cov * (spec * 0.85 + centerCrest * 1.15));
+        }
+      }
+    }
+  }
+
+  c.splatStarGlint(cx, cy, 8.5, [1.0, 0.98, 0.8], 1.25, 0);
+  return c.toRgbaImage(0.32);
 }
 
 // ----------------------------------------------------------------------------
@@ -3612,71 +4457,58 @@ function makeProjectilesAndVfx(vfxSheet: RgbaImage): AtlasEntrySpec[] {
     { name: 'proj_enemy_volt', w: 56, h: 56, image: renderEnemyVolt(56, 257) },
   );
 
-  // 4. 3 Real Midpoint-Displacement Fractal Branching Electric Arcs (256 × 72) + Sky EMP Pillar (120 × 340)
+  // 4. 3 Fractal Branching Electric Arcs (256 × 72) + 4-Frame Sky EMP Lightning Pillar (112 × 320)
   list.push(
     { name: 'arc_0', w: 256, h: 72, image: renderFractalArc(256, 72, 307), anchor: { x: 0, y: 0.5 } },
     { name: 'arc_1', w: 256, h: 72, image: renderFractalArc(256, 72, 419), anchor: { x: 0, y: 0.5 } },
     { name: 'arc_2', w: 256, h: 72, image: renderFractalArc(256, 72, 541), anchor: { x: 0, y: 0.5 } },
-    { name: 'fx_emp_pillar', w: 120, h: 340, image: renderEmpPillar(120, 340, 887), anchor: { x: 0.5, y: 0.91 } },
+    ...([0, 1, 2, 3] as const).map((f) => ({
+      name: `fx_emp_pillar_${f}`,
+      w: 112,
+      h: 320,
+      image: renderEmpPillarFrame(112, 320, f),
+      anchor: { x: 0.5, y: 0.91 },
+    })),
   );
 
-  // 5. Hand-Painted 3/4 Perspective Upright Tornado Funnels (184×208 × 2 animated wave frames each)
+  // 5. Hand-Painted 3/4 Perspective Upright Tornado Funnels (168×192 × 6 seamless helical frames each)
   const windCutout = extractBlackBgVfx(sliceGrid(vfxSheet, 2, 2, 0, 0));
   const fireCutout = extractBlackBgVfx(sliceGrid(vfxSheet, 2, 2, 1, 0));
   const iceCutout = extractBlackBgVfx(sliceGrid(vfxSheet, 2, 2, 0, 1));
   const explosionCutout = extractBlackBgVfx(sliceGrid(vfxSheet, 2, 2, 1, 1));
 
-  list.push(
-    {
-      name: 'haz_cyclone',
-      w: 184,
-      h: 208,
-      image: renderTornadoFrame(windCutout, 184, 208, 0),
-      anchor: { x: 0.5, y: 0.86 },
-    },
-    {
-      name: 'haz_cyclone_1',
-      w: 184,
-      h: 208,
-      image: renderTornadoFrame(windCutout, 184, 208, 1),
-      anchor: { x: 0.5, y: 0.86 },
-    },
-    {
-      name: 'haz_fire_tornado',
-      w: 184,
-      h: 208,
-      image: renderTornadoFrame(fireCutout, 184, 208, 0),
-      anchor: { x: 0.5, y: 0.86 },
-    },
-    {
-      name: 'haz_fire_tornado_1',
-      w: 184,
-      h: 208,
-      image: renderTornadoFrame(fireCutout, 184, 208, 1),
-      anchor: { x: 0.5, y: 0.86 },
-    },
-    {
-      name: 'haz_blizzard_vortex',
-      w: 184,
-      h: 208,
-      image: renderTornadoFrame(iceCutout, 184, 208, 0),
-      anchor: { x: 0.5, y: 0.86 },
-    },
-    {
-      name: 'haz_blizzard_vortex_1',
-      w: 184,
-      h: 208,
-      image: renderTornadoFrame(iceCutout, 184, 208, 1),
-      anchor: { x: 0.5, y: 0.86 },
-    },
-  );
+  for (let f = 0; f < 6; f++) {
+    list.push(
+      {
+        name: `haz_cyclone_${f}`,
+        w: 168,
+        h: 192,
+        image: renderTornadoFrame(windCutout, 168, 192, f, 6, 'wind'),
+        anchor: { x: 0.5, y: 0.86 },
+      },
+      {
+        name: `haz_fire_tornado_${f}`,
+        w: 168,
+        h: 192,
+        image: renderTornadoFrame(fireCutout, 168, 192, f, 6, 'fire'),
+        anchor: { x: 0.5, y: 0.86 },
+      },
+      {
+        name: `haz_blizzard_vortex_${f}`,
+        w: 168,
+        h: 192,
+        image: renderTornadoFrame(iceCutout, 168, 192, f, 6, 'ice'),
+        anchor: { x: 0.5, y: 0.86 },
+      },
+    );
+  }
 
   // 6. Ground Fire Sea, Scorched Molten Tracks, Cryo Mist, Fractal Ball Lightning
   list.push(
-    { name: 'haz_fire_zone', w: 160, h: 160, image: renderFireZone(160, 701) },
-    { name: 'haz_scorched_trail', w: 144, h: 144, image: renderScorchedTrail(144, 719) },
-    { name: 'haz_cryo_mist', w: 160, h: 160, image: renderCryoMist(160, 733) },
-    { name: 'haz_ball_lightning', w: 128, h: 128, image: renderBallLightning(128, 751) },
+    { name: 'haz_fire_zone', w: 144, h: 144, image: renderFireZone(144, 701) },
+    { name: 'haz_scorched_trail', w: 136, h: 136, image: renderScorchedTrail(136, 719) },
+    { name: 'haz_cryo_mist', w: 144, h: 144, image: renderCryoMist(144, 733) },
+    { name: 'haz_ball_lightning', w: 120, h: 120, image: renderBallLightning(120, 751) },
   );
 
   // 7. Volumetric Energy Beams
@@ -3691,12 +4523,12 @@ function makeProjectilesAndVfx(vfxSheet: RgbaImage): AtlasEntrySpec[] {
     { name: 'fx_ice_shell', w: 128, h: 128, image: renderIceShell(128, 907) },
     { name: 'fx_burn', w: 96, h: 96, image: renderBurnOverlay(96, 919) },
     { name: 'fx_shock', w: 112, h: 112, image: renderShockOverlay(112, 929) },
-    { name: 'fx_boss_shield', w: 192, h: 192, image: renderBossShield(192) },
+    { name: 'fx_boss_shield', w: 168, h: 168, image: renderBossShield(168) },
   );
 
   // 9. Silky Gaussian Soft Glow, Ground Shadow, Tactical Focus Reticle
   list.push(
-    { name: 'fx_glow_soft', w: 128, h: 128, image: renderSoftGlow(128) },
+    { name: 'fx_glow_soft', w: 96, h: 96, image: renderSoftGlow(96) },
     { name: 'shadow_ellipse', w: 96, h: 48, image: renderShadowEllipse(96, 48) },
     {
       name: 'focus_reticle',
@@ -3715,21 +4547,36 @@ function makeProjectilesAndVfx(vfxSheet: RgbaImage): AtlasEntrySpec[] {
     },
   );
 
-  // 10. Volumetric Shockwave Ring & Hand-Painted Thick-Brush Volumetric Explosion Cloud (196×196)
+  // 10. Volumetric Shockwave Ring, 8-Frame Fire Explosion Flipbook & 4-Frame Ice Burst
+  // (Legacy `fx_explosion_glow` aliases peak frame `fx_exp_2` at zero extra atlas bytes)
   list.push(
-    { name: 'fx_ring_shockwave', w: 192, h: 192, image: renderShockwaveRing(192, 953) },
-    {
-      name: 'fx_explosion_glow',
-      w: 196,
-      h: 196,
-      image: renderWarpedSprite(explosionCutout, 196, 196, { fitScale: 0.96, pivotY: 0.5 }),
-    },
+    { name: 'fx_ring_shockwave', w: 176, h: 176, image: renderShockwaveRing(176, 953) },
+    ...([0, 1, 2, 3, 4, 5, 6, 7] as const).map((f) => ({
+      name: `fx_exp_${f}`,
+      w: 160,
+      h: 160,
+      image: renderExplosionFlipbookFrame(explosionCutout, 160, f),
+      anchor: { x: 0.5, y: 0.5 },
+    })),
+    ...([0, 1, 2, 3] as const).map((f) => ({
+      name: `fx_ice_burst_${f}`,
+      w: 144,
+      h: 144,
+      image: renderIceBurstFrame(144, f),
+      anchor: { x: 0.5, y: 0.5 },
+    })),
+  );
+
+  // 10B. Core Companion Pet Rig Ornaments (Perspective Elemental Ring + Floating Golden Hex Buckler)
+  list.push(
+    { name: 'fx_pet_ring', w: 96, h: 96, image: renderPetRing(96), anchor: { x: 0.5, y: 0.5 } },
+    { name: 'fx_pet_buckler', w: 40, h: 52, image: renderPetBuckler(40, 52), anchor: { x: 0.5, y: 0.5 } },
   );
 
   // 11. NEW 2.5D Battlefield Detail Decals & Spent Brass Shell Casing
   list.push(
-    { name: 'fx_decal_scorch', w: 144, h: 144, image: renderDecalScorch(144, 1009) },
-    { name: 'fx_decal_frost', w: 144, h: 144, image: renderDecalFrost(144, 1019) },
+    { name: 'fx_decal_scorch', w: 128, h: 128, image: renderDecalScorch(128, 1009) },
+    { name: 'fx_decal_frost', w: 128, h: 128, image: renderDecalFrost(128, 1019) },
     { name: 'fx_shell_casing', w: 24, h: 12, image: renderShellCasing(24, 12) },
   );
 
@@ -3740,31 +4587,116 @@ function makeProjectilesAndVfx(vfxSheet: RgbaImage): AtlasEntrySpec[] {
 }
 
 // ============================================================================
-// Shelf Bin Packer (2048 × 2048)
+// MaxRects Best-Short-Side-Fit (BSSF) 2D Bin Packer (2048 × 2048)
 // ============================================================================
 
+interface FreeRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
 function packSpecs(specs: readonly AtlasEntrySpec[], atlasSize: number, pad: number): PackedRect[] {
-  const sorted = [...specs].sort((a, b) => b.h - a.h || b.w - a.w);
+  // Sort by max side descending, then area descending for optimal BSSF packing density
+  const sorted = [...specs].sort(
+    (a, b) => Math.max(b.w, b.h) - Math.max(a.w, a.h) || b.w * b.h - a.w * a.h,
+  );
   const packed: PackedRect[] = [];
-  let cursorX = pad;
-  let cursorY = pad;
-  let shelfH = 0;
+  let freeRects: FreeRect[] = [{ x: pad, y: pad, w: atlasSize - pad, h: atlasSize - pad }];
 
   for (const spec of sorted) {
-    if (cursorX + spec.w + pad > atlasSize) {
-      cursorX = pad;
-      cursorY += shelfH + pad;
-      shelfH = 0;
+    const reqW = spec.w + pad;
+    const reqH = spec.h + pad;
+
+    let bestIndex = -1;
+    let bestShortSide = Infinity;
+    let bestLongSide = Infinity;
+    let bestY = Infinity;
+
+    for (let i = 0; i < freeRects.length; i++) {
+      const fr = freeRects[i]!;
+      if (fr.w < reqW || fr.h < reqH) continue;
+      const leftoverH = fr.w - reqW;
+      const leftoverV = fr.h - reqH;
+      const shortSide = Math.min(leftoverH, leftoverV);
+      const longSide = Math.max(leftoverH, leftoverV);
+      if (
+        shortSide < bestShortSide ||
+        (shortSide === bestShortSide &&
+          (longSide < bestLongSide || (longSide === bestLongSide && fr.y < bestY)))
+      ) {
+        bestShortSide = shortSide;
+        bestLongSide = longSide;
+        bestY = fr.y;
+        bestIndex = i;
+      }
     }
-    if (cursorY + spec.h + pad > atlasSize) {
+
+    if (bestIndex < 0) {
       throw new Error(
         `Atlas overflow (${atlasSize}x${atlasSize}) while packing "${spec.name}" (${spec.w}x${spec.h})`,
       );
     }
-    packed.push({ spec, x: cursorX, y: cursorY, w: spec.w, h: spec.h });
-    cursorX += spec.w + pad;
-    if (spec.h > shelfH) shelfH = spec.h;
+
+    const chosen = freeRects[bestIndex]!;
+    const placed: FreeRect = { x: chosen.x, y: chosen.y, w: reqW, h: reqH };
+    packed.push({ spec, x: placed.x, y: placed.y, w: spec.w, h: spec.h });
+
+    // Split all free rects intersected by the placed rect
+    const nextFree: FreeRect[] = [];
+    for (const fr of freeRects) {
+      const intersects =
+        placed.x < fr.x + fr.w &&
+        placed.x + placed.w > fr.x &&
+        placed.y < fr.y + fr.h &&
+        placed.y + placed.h > fr.y;
+      if (!intersects) {
+        nextFree.push(fr);
+        continue;
+      }
+      if (placed.x > fr.x) {
+        nextFree.push({ x: fr.x, y: fr.y, w: placed.x - fr.x, h: fr.h });
+      }
+      if (placed.x + placed.w < fr.x + fr.w) {
+        nextFree.push({
+          x: placed.x + placed.w,
+          y: fr.y,
+          w: fr.x + fr.w - (placed.x + placed.w),
+          h: fr.h,
+        });
+      }
+      if (placed.y > fr.y) {
+        nextFree.push({ x: fr.x, y: fr.y, w: fr.w, h: placed.y - fr.y });
+      }
+      if (placed.y + placed.h < fr.y + fr.h) {
+        nextFree.push({
+          x: fr.x,
+          y: placed.y + placed.h,
+          w: fr.w,
+          h: fr.y + fr.h - (placed.y + placed.h),
+        });
+      }
+    }
+
+    // Prune any free rect strictly contained inside another free rect
+    const pruned: FreeRect[] = [];
+    for (let i = 0; i < nextFree.length; i++) {
+      const a = nextFree[i]!;
+      let contained = false;
+      for (let j = 0; j < nextFree.length; j++) {
+        if (i === j) continue;
+        const b = nextFree[j]!;
+        if (a.x >= b.x && a.y >= b.y && a.x + a.w <= b.x + b.w && a.y + a.h <= b.y + b.h) {
+          contained = true;
+          break;
+        }
+      }
+      if (!contained) pruned.push(a);
+    }
+    freeRects = pruned;
   }
+
   return packed;
 }
 
@@ -3906,10 +4838,10 @@ async function main() {
     arch: AnimArchetype;
     enclosed?: boolean;
   }> = [
-    { name: 'boss_bulldozer', col: 0, row: 0, w: 192, h: 192, arch: 'boss_heavy', enclosed: true },
-    { name: 'boss_volt_queen', col: 1, row: 0, w: 200, h: 184, arch: 'boss_flyer', enclosed: true },
-    { name: 'boss_cryo_titan', col: 0, row: 1, w: 192, h: 192, arch: 'boss_heavy' },
-    { name: 'boss_meltdown', col: 1, row: 1, w: 192, h: 192, arch: 'boss_melt' },
+    { name: 'boss_bulldozer', col: 0, row: 0, w: 176, h: 176, arch: 'boss_heavy', enclosed: true },
+    { name: 'boss_volt_queen', col: 1, row: 0, w: 184, h: 172, arch: 'boss_flyer', enclosed: true },
+    { name: 'boss_cryo_titan', col: 0, row: 1, w: 176, h: 176, arch: 'boss_heavy' },
+    { name: 'boss_meltdown', col: 1, row: 1, w: 176, h: 176, arch: 'boss_melt' },
   ];
   for (const item of bossLayout) {
     const cutout = floodFillCutoutWhiteBg(sliceGrid(bossesSheet, 2, 2, item.col, item.row), {
@@ -3918,21 +4850,24 @@ async function main() {
     specs.push(...generate4AnimFrames(item.name, cutout, item.w, item.h, item.arch));
   }
 
-  // Sheet 4: 2×2 Heroes (+ L2 180×180 WebP portraits)
-  const heroLayout: Array<{ name: string; col: number; row: number; enclosed?: boolean }> = [
+  // Sheet 4: 2×2 Heroes (full sprite + 3-part anatomical split legs/upper/gun + L2 180×180 WebP portraits)
+  const heroLayout: Array<{ name: string; col: number; row: number }> = [
     { name: 'hero_standard_rifle', col: 0, row: 0 },
-    { name: 'hero_twin_gatling', col: 1, row: 0, enclosed: true },
+    { name: 'hero_twin_gatling', col: 1, row: 0 },
     { name: 'hero_pulse_carbine', col: 0, row: 1 },
     { name: 'hero_frostfire_twin', col: 1, row: 1 },
   ];
   const portraitTasks: Array<{ id: string; img: RgbaImage }> = [];
   for (const item of heroLayout) {
+    // Enable removeEnclosedPureWhite on all 4 heroes to eliminate inner collar/arm/ammo-belt white pockets
     const cutout = floodFillCutoutWhiteBg(sliceGrid(heroesSheet, 2, 2, item.col, item.row), {
-      removeEnclosedPureWhite: item.enclosed,
+      removeEnclosedPureWhite: true,
     });
-    const atlasImg = renderWarpedSprite(cutout, 180, 180, { fitScale: 0.92, pivotY: 0.5 });
-    specs.push({ name: item.name, w: 180, h: 180, image: atlasImg, anchor: { x: 0.5, y: 0.56 } });
-    portraitTasks.push({ id: item.name, img: atlasImg });
+    const atlasImg = renderWarpedSprite(cutout, 160, 160, { fitScale: 0.92, pivotY: 0.5 });
+    const portraitImg = renderWarpedSprite(cutout, 180, 180, { fitScale: 0.92, pivotY: 0.5 });
+    specs.push({ name: item.name, w: 160, h: 160, image: atlasImg, anchor: { x: 0.5, y: 0.56 } });
+    specs.push(...splitHeroParts(item.name, cutout));
+    portraitTasks.push({ id: item.name, img: portraitImg });
   }
 
   // Sheet 5: 2×2 Core Companion Pets (+ L2 180×180 WebP portraits)
@@ -3972,9 +4907,9 @@ async function main() {
     },
     {
       name: 'veh_doomsday_tank',
-      w: 144,
-      h: 168,
-      image: renderWarpedSprite(tankCut, 144, 168, { fitScale: 0.94, pivotY: 0.5 }),
+      w: 136,
+      h: 156,
+      image: renderWarpedSprite(tankCut, 136, 156, { fitScale: 0.94, pivotY: 0.5 }),
     },
     {
       name: 'veh_drone_0',
@@ -4080,7 +5015,17 @@ async function main() {
 
   const atlasPng = encodePngRgba(ATLAS_SIZE, ATLAS_SIZE, atlasRgba);
   const atlasWebpPath = path.join(OUT_DIR, 'battle-atlas.webp');
-  await encodeWebpFromPngBuffer(atlasPng, atlasWebpPath, 84, 95);
+  // Strict commercial WebP budget encoding: -q 80 -alpha_q 92 keeps battle-atlas.webp <= 980 KB
+  await encodeWebpFromPngBuffer(atlasPng, atlasWebpPath, 80, 92, [
+    '-af',
+    '-pass',
+    '10',
+    '-sns',
+    '90',
+    '-alpha_filter',
+    'best',
+    '-mt',
+  ]);
 
   // Compute content-addressed cache-busting SHA-256 prefix (8 hex chars)
   const atlasWebpBuf = await readFile(atlasWebpPath);
@@ -4115,6 +5060,29 @@ async function main() {
     };
   }
 
+  // Zero-pixel-cost backwards-compatible frame aliases pointing directly to upgraded flipbook frames
+  const FRAME_ALIASES: ReadonlyArray<readonly [string, string]> = [
+    ['haz_cyclone', 'haz_cyclone_0'],
+    ['haz_fire_tornado', 'haz_fire_tornado_0'],
+    ['haz_blizzard_vortex', 'haz_blizzard_vortex_0'],
+    ['fx_emp_pillar', 'fx_emp_pillar_0'],
+    ['fx_explosion_glow', 'fx_exp_2'],
+  ];
+  for (const [alias, target] of FRAME_ALIASES) {
+    const srcEntry = frames[target];
+    if (!srcEntry) {
+      throw new Error(`Missing alias target frame "${target}" for "${alias}"`);
+    }
+    frames[alias] = {
+      frame: { ...srcEntry.frame },
+      rotated: srcEntry.rotated,
+      trimmed: srcEntry.trimmed,
+      spriteSourceSize: { ...srcEntry.spriteSourceSize },
+      sourceSize: { ...srcEntry.sourceSize },
+      ...(srcEntry.anchor ? { anchor: { ...srcEntry.anchor } } : {}),
+    };
+  }
+
   const animGroups = [
     'walker',
     'runner',
@@ -4139,16 +5107,19 @@ async function main() {
   animations['veh_drone'] = ['veh_drone_0', 'veh_drone_1'];
   animations['muzzle_flash'] = ['muzzle_flash_0', 'muzzle_flash_1'];
   animations['arc'] = ['arc_0', 'arc_1', 'arc_2'];
-  animations['haz_cyclone'] = ['haz_cyclone', 'haz_cyclone_1'];
-  animations['haz_fire_tornado'] = ['haz_fire_tornado', 'haz_fire_tornado_1'];
-  animations['haz_blizzard_vortex'] = ['haz_blizzard_vortex', 'haz_blizzard_vortex_1'];
+  animations['haz_cyclone'] = [0, 1, 2, 3, 4, 5].map((i) => `haz_cyclone_${i}`);
+  animations['haz_fire_tornado'] = [0, 1, 2, 3, 4, 5].map((i) => `haz_fire_tornado_${i}`);
+  animations['haz_blizzard_vortex'] = [0, 1, 2, 3, 4, 5].map((i) => `haz_blizzard_vortex_${i}`);
+  animations['fx_exp'] = [0, 1, 2, 3, 4, 5, 6, 7].map((i) => `fx_exp_${i}`);
+  animations['fx_emp_pillar'] = [0, 1, 2, 3].map((i) => `fx_emp_pillar_${i}`);
+  animations['fx_ice_burst'] = [0, 1, 2, 3].map((i) => `fx_ice_burst_${i}`);
 
   const atlasJson = {
     frames,
     animations,
     meta: {
       app: 'deadfire-build-atlas',
-      version: '2.1.0',
+      version: '3.0.0',
       image: `battle-atlas.webp?v=${versionHash}`,
       format: 'RGBA8888',
       size: { w: ATLAS_SIZE, h: ATLAS_SIZE },
@@ -4199,6 +5170,11 @@ async function main() {
   );
   console.log(`Done in ${Date.now() - startMs} ms.`);
 
+  if (sizes['battle-atlas.webp']! > ATLAS_WEBP_BUDGET_BYTES) {
+    throw new Error(
+      `battle-atlas.webp budget exceeded: ${sizes['battle-atlas.webp']} B > ${ATLAS_WEBP_BUDGET_BYTES} B`,
+    );
+  }
   if (l1Bytes > L1_BUDGET_BYTES) {
     throw new Error(`L1 asset budget exceeded: ${l1Bytes} B > ${L1_BUDGET_BYTES} B`);
   }

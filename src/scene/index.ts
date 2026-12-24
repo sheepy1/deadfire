@@ -8,23 +8,37 @@ export {
 export {
   ALL_REQUIRED_ATLAS_FRAMES,
   ARC_FRAMES,
+  ATLAS_FRAME_ALIASES,
   ATLAS_JSON_URL,
+  ATLAS_WEBP_BUDGET_BYTES,
   ATLAS_WEBP_URL,
+  BLIZZARD_VORTEX_FRAMES,
   BOSS_IDS,
   CORE_PET_IDS,
+  CYCLONE_FRAMES,
   DRONE_FRAMES,
+  EMP_PILLAR_FRAMES,
+  EXPLOSION_FLIPBOOK_FRAMES,
+  FIRE_TORNADO_FRAMES,
   GUN_SKIN_IDS,
   HERO_BANNER_URL,
+  HERO_PART_FRAMES,
   HERO_SKIN_FRAMES,
+  ICE_BURST_FRAMES,
   L1_ATLAS_BUDGET_BYTES,
   LAVA_ORB_FRAMES,
   MONSTER_IDS,
   MUZZLE_FLASH_FRAMES,
+  PET_PART_FRAMES,
   PORTRAIT_IDS,
   REQUIRED_STATIC_FRAMES,
+  SKILL_ICON_IDS,
   WALL_STATE_FRAMES,
   chapterBgUrl,
   portraitUrl,
+  skillIconUrl,
+  type HeroPartFrameSet,
+  type SkillIconId,
 } from './atlasManifest';
 export {
   DAMAGE_STYLE_MAP,
@@ -35,3 +49,6 @@ export {
   type DamageStyleSpec,
   type EnemyHitEvent,
 } from './damageAggregator';
+export * from './rig';
+export * from './fx';
+export * from './shaders';

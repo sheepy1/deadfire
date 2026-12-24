@@ -1,0 +1,33 @@
+export {
+  DEATH_ELECTRIC_BOSS_DURATION_MS,
+  DEATH_ELECTRIC_BOSS_STROBE_MS,
+  DEATH_ELECTRIC_DURATION_MS,
+  DEATH_ELECTRIC_STROBE_MS,
+  DEATH_FIRE_BOSS_DURATION_MS,
+  DEATH_FIRE_DURATION_MS,
+  DEATH_ICE_BOSS_CRACK_MS,
+  DEATH_ICE_BOSS_DURATION_MS,
+  DEATH_ICE_CRACK_MS,
+  DEATH_ICE_DURATION_MS,
+  DEATH_PHYSICAL_BOSS_DURATION_MS,
+  DEATH_PHYSICAL_BOSS_FADE_START_MS,
+  DEATH_PHYSICAL_DURATION_MS,
+  DEATH_PHYSICAL_FADE_START_MS,
+  DEATH_POOL_DEFAULT_SIZE,
+  DeathAnimPool,
+  resolveDeathAnimMode,
+  type DeathAnimMode,
+  type DeathEmitParticleCallback,
+  type DeathParticleKind,
+  type DeathSpawnParams,
+} from './DeathAnimPool';
+
+export {
+  FLIPBOOK_DEFAULT_FADE_TAIL_RATIO,
+  FLIPBOOK_POOL_DEFAULT_SIZE,
+  VfxFlipbookPool,
+  fillBurstEaseOutThresholds,
+  type FlipbookBlendMode,
+  type FlipbookPacing,
+  type FlipbookSpawnOptions,
+} from './VfxFlipbookPool';

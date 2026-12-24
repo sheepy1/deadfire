@@ -4,11 +4,13 @@ import {
   BitmapFont,
   BitmapText,
   Container,
+  Rectangle,
   Sprite,
   Spritesheet,
   Texture,
+  type Filter,
 } from 'pixi.js';
-import type { ActiveSkillId, CoreId, ElementType, EnemyKindId, GunSkinId } from '../data';
+import type { ActiveSkillId, BossId, CoreId, ElementType, EnemyKindId, GunSkinId } from '../data';
 import type {
   BattleEvent,
   BattleSnapshot,
@@ -22,7 +24,10 @@ import {
   BLIZZARD_VORTEX_FRAMES,
   CYCLONE_FRAMES,
   DRONE_FRAMES,
+  EMP_PILLAR_FRAMES,
+  EXPLOSION_FLIPBOOK_FRAMES,
   FIRE_TORNADO_FRAMES,
+  ICE_BURST_FRAMES,
   LAVA_ORB_FRAMES,
   MUZZLE_FLASH_FRAMES,
   chapterBgUrl,
@@ -32,6 +37,20 @@ import {
   DamageTextAggregator,
   type DamagePopup,
 } from './damageAggregator';
+import {
+  DeathAnimPool,
+  VfxFlipbookPool,
+  type DeathEmitParticleCallback,
+  type DeathParticleKind,
+} from './fx';
+import {
+  BossRig,
+  CORE_PET_AURA_TINT,
+  CorePetRig,
+  HeroRig,
+  type MutableVec2,
+} from './rig';
+import { createBattleShaderSuite, type BattleShaderSuite } from './shaders';
 
 export const SCENE_TARGET_FPS = 60;
 export const LOGICAL_VIEWPORT = {
@@ -48,12 +67,13 @@ const WALL_WIRE_Y = 755;
 const HERO_X = 270;
 const HERO_Y = 810;
 const HERO_BASE_SCALE = 0.64;
-const HERO_MAX_AIM_ROT = Math.PI / 6; // ±30° natural human upper-body turn
 const HERO_FIRE_LIGHT_MS = 82;
 
 const CORE_PET_X = 200;
 const CORE_PET_Y = 804;
 const CORE_PET_BASE_SCALE = 0.5;
+
+const TORNADO_FRAME_MS = 62.5; // 16 fps smooth 6-frame helical funnel cycle
 
 const ENEMY_VISUAL_SCALE_BOOST = 1.26;
 
@@ -85,13 +105,6 @@ const ELEMENT_TINT: Readonly<Record<ElementType, number>> = {
   ordnance: 0xfbbf24,
 };
 
-const CORE_AURA_TINT: Readonly<Record<CoreId, number>> = {
-  core_thermo: 0xf97316,
-  core_cryo: 0x38bdf8,
-  core_emp: 0xc084fc,
-  core_bastion: 0xfacc15,
-};
-
 const CORE_ELEMENT_MAP: Readonly<Record<CoreId, ElementType>> = {
   core_thermo: 'fire',
   core_cryo: 'ice',
@@ -99,12 +112,17 @@ const CORE_ELEMENT_MAP: Readonly<Record<CoreId, ElementType>> = {
   core_bastion: 'ordnance',
 };
 
-const HERO_MUZZLE_LOCAL_OFFSET: Readonly<Record<GunSkinId, { dx: number; dy: number }>> = {
-  standard_rifle: { dx: 16, dy: -56 },
-  twin_gatling: { dx: 18, dy: -58 },
-  pulse_carbine: { dx: 17, dy: -56 },
-  frostfire_twin: { dx: 17, dy: -56 },
-};
+function asBossId(kind: EnemyKindId): BossId | null {
+  if (
+    kind === 'boss_bulldozer' ||
+    kind === 'boss_volt_queen' ||
+    kind === 'boss_cryo_titan' ||
+    kind === 'boss_meltdown'
+  ) {
+    return kind;
+  }
+  return null;
+}
 
 // ============================================================================
 // Asset Preloading Cache (Singleton memoization)
@@ -171,6 +189,7 @@ interface EnemyVisual {
   container: Container;
   body: Sprite;
   hitFlash: Sprite;
+  bossRageGlow: Sprite;
   iceOverlay: Sprite;
   burnOverlay: Sprite;
   shockOverlay: Sprite;
@@ -197,15 +216,12 @@ interface ActiveArc {
 
 interface ActiveRing {
   ring: Sprite;
-  cloud: Sprite;
   flash: Sprite;
   lifeMs: number;
   maxLifeMs: number;
   startScale: number;
   endScale: number;
-  cloudBaseScale: number;
   flashBaseScale: number;
-  cloudVRot: number;
 }
 
 interface TornadoVisual {
@@ -218,8 +234,6 @@ interface TornadoVisual {
 }
 
 interface ActiveEmpPillar {
-  pillar: Sprite;
-  coreFlash: Sprite;
   groundSpot: Sprite;
   ringContainer: Container;
   groundRing: Sprite;
@@ -227,10 +241,7 @@ interface ActiveEmpPillar {
   maxLifeMs: number;
   targetX: number;
   targetY: number;
-  baseScaleX: number;
-  baseScaleY: number;
   ringTargetScale: number;
-  strobeSeed: number;
 }
 
 interface ActiveImpactGlow {
@@ -329,13 +340,6 @@ interface ActiveBeamPair {
   capEnd: Sprite;
 }
 
-function wrapAngleDiff(from: number, to: number): number {
-  let diff = (to - from) % (Math.PI * 2);
-  if (diff > Math.PI) diff -= Math.PI * 2;
-  if (diff < -Math.PI) diff += Math.PI * 2;
-  return diff;
-}
-
 function matchesCoreSkill(coreId: CoreId, skillId: ActiveSkillId, synergy?: string): boolean {
   if (coreId === 'core_thermo') {
     return (
@@ -404,21 +408,47 @@ export class BattleScene {
   private readonly wallWireGlowSprite: Sprite;
   private readonly wallWireArcSprite: Sprite;
 
-  // Q-Chibi Vanguard Hero + Dynamic Gunfire Lights + Muzzle VFX
+  // Q-Chibi Vanguard Hero Skeletal Rig + Dynamic Gunfire Lights + Muzzle VFX
   private readonly heroFireDeckLight: Sprite;
   private readonly heroShadowSprite: Sprite;
-  private readonly heroSprite: Sprite;
+  private readonly heroRig: HeroRig;
   private readonly heroShoulderLight: Sprite;
   private readonly muzzleGlowSprite: Sprite;
   private readonly muzzleFlashSprite: Sprite;
 
-  // Core Companion Floating Pet + Ground Light + Skill Charge Halo
+  // Core Companion Floating Pet Skeletal Rig + Ground Light + Skill Charge Halo
   private readonly coreShadowSprite: Sprite;
   private readonly coreGroundLightSprite: Sprite;
   private readonly coreAuraSprite: Sprite;
-  private readonly corePetSprite: Sprite;
+  private readonly corePetRig: CorePetRig;
   private readonly coreChargeRingSprite: Sprite;
   private readonly coreChargeFlareSprite: Sprite;
+
+  // Boss Skeletal Motion Rig + Pooled Death Disintegration & Multi-Frame Flipbook FX + GLSL Shaders
+  private readonly bossRig: BossRig;
+  private readonly deathAnimPool: DeathAnimPool;
+  private readonly normalFlipbookPool: VfxFlipbookPool;
+  private readonly addFlipbookPool: VfxFlipbookPool;
+  private readonly shaderSuite: BattleShaderSuite;
+  private readonly shockwaveFilters: Filter[] | null;
+  private readonly localScreenFilterArea = new Rectangle(
+    0,
+    0,
+    LOGICAL_VIEWPORT.width,
+    LOGICAL_VIEWPORT.height,
+  );
+
+  // Pre-cached flipbook & 6-frame tornado texture arrays (zero per-frame allocations)
+  private readonly explosionTextures: readonly Texture[];
+  private readonly empPillarTextures: readonly Texture[];
+  private readonly iceBurstTextures: readonly Texture[];
+  private readonly cycloneTextures: readonly Texture[];
+  private readonly fireTornadoTextures: readonly Texture[];
+  private readonly blizzardVortexTextures: readonly Texture[];
+
+  // Reusable zero-GC scratch vector & bound death particle emitter
+  private readonly tmpVec: MutableVec2 = { x: 0, y: 0 };
+  private readonly boundDeathParticleEmit: DeathEmitParticleCallback;
 
   // Tactical & screen overlays
   private readonly focusReticleSprite: Sprite;
@@ -455,15 +485,15 @@ export class BattleScene {
   private currentChapterId: 1 | 2 | 3 | 4;
   private currentGunSkin: GunSkinId = 'standard_rifle';
   private currentCoreId: CoreId | null = null;
-  private turretVisualAngle = -Math.PI / 2;
-  private heroVisualRot = 0;
-  private heroRecoil = 0;
+  private activeBossId: number | null = null;
+  private activeBossKind: BossId | null = null;
+  private lastBossX = LOGICAL_VIEWPORT.width * 0.5;
+  private lastBossY = 180;
+  private lastBossShieldHp = 0;
+  private lastBossHitRigMs = -1000;
   private heroFireLightMs = 0;
   private muzzleFlashMs = 0;
   private muzzleFrame = 0;
-  private corePulseMs = 0;
-  private corePulseMaxMs = 420;
-  private corePulseStrength = 1;
   private coreChargeMs = 0;
   private coreChargeMaxMs = 380;
   private coreChargeAngle = -Math.PI / 2;
@@ -500,6 +530,45 @@ export class BattleScene {
 
     ensureDamageFontInstalled();
 
+    // Pre-cache multi-frame flipbook & 6-frame tornado texture arrays once (zero per-frame GC)
+    this.explosionTextures = EXPLOSION_FLIPBOOK_FRAMES.map((name) => this.tex(name));
+    this.empPillarTextures = EMP_PILLAR_FRAMES.map((name) => this.tex(name));
+    this.iceBurstTextures = ICE_BURST_FRAMES.map((name) => this.tex(name));
+    this.cycloneTextures = CYCLONE_FRAMES.map((name) => this.tex(name));
+    this.fireTornadoTextures = FIRE_TORNADO_FRAMES.map((name) => this.tex(name));
+    this.blizzardVortexTextures = BLIZZARD_VORTEX_FRAMES.map((name) => this.tex(name));
+
+    // Initialize skeletal rigs, pooled elemental death & flipbook FX, and WebGL2 GLSL shader suite
+    this.bossRig = new BossRig({ textures: this.sheet.textures });
+    this.deathAnimPool = new DeathAnimPool(32);
+    this.normalFlipbookPool = new VfxFlipbookPool(48);
+    this.addFlipbookPool = new VfxFlipbookPool(48);
+    this.boundDeathParticleEmit = (kind, x, y, tint) =>
+      this.emitDeathPoolParticle(kind, x, y, tint);
+
+    this.shaderSuite = createBattleShaderSuite({
+      renderer: this.app.renderer,
+      aspect: LOGICAL_VIEWPORT.width / LOGICAL_VIEWPORT.height,
+      bloomOptions: {
+        threshold: 0.48,
+        intensity: 0.54,
+        spread: 2.2,
+      },
+    });
+    this.shockwaveFilters = this.shaderSuite.shockwave
+      ? [this.shaderSuite.shockwave.filter]
+      : null;
+
+    // Mount selective HDR bloom strictly on additiveFxLayer (entities & damage text stay razor-sharp)
+    if (this.shaderSuite.bloom) {
+      this.additiveFxLayer.filters = [this.shaderSuite.bloom];
+    }
+    // Mount real-time heat-haze/airflow shader on tornadoLayer (disabled when 0 tornadoes active -> 0 GPU cost)
+    if (this.shaderSuite.energyFlow) {
+      this.shaderSuite.energyFlow.enabled = false;
+      this.tornadoLayer.filters = [this.shaderSuite.energyFlow];
+    }
+
     // Assemble full-bleed Cover backdrop + logical 540×960 battlefield hierarchy
     this.entityLayer.sortableChildren = true;
     this.tornadoLayer.sortableChildren = true;
@@ -508,14 +577,17 @@ export class BattleScene {
       this.groundHazardLayer,
       this.groundLightLayer,
     );
+    this.additiveFxLayer.addChild(this.addFlipbookPool.container);
     this.worldContainer.addChild(
       this.groundFxLayer,
       this.shadowLayer,
       this.entityLayer,
+      this.deathAnimPool.container,
       this.tornadoLayer,
       this.airLayer,
       this.wallAndTurretLayer,
       this.projectileLayer,
+      this.normalFlipbookPool.container,
       this.additiveFxLayer,
       this.damageTextLayer,
       this.overlayLayer,
@@ -640,11 +712,13 @@ export class BattleScene {
     this.coreAuraSprite.scale.set(0.72);
     this.coreAuraSprite.visible = false;
 
-    this.corePetSprite = new Sprite(this.tex('core_thermo'));
-    this.corePetSprite.anchor.set(0.5);
-    this.corePetSprite.position.set(CORE_PET_X, CORE_PET_Y);
-    this.corePetSprite.scale.set(CORE_PET_BASE_SCALE);
-    this.corePetSprite.visible = false;
+    this.corePetRig = new CorePetRig({
+      textures: this.sheet.textures,
+      coreId: this.currentCoreId,
+      x: CORE_PET_X,
+      y: CORE_PET_Y,
+      scale: CORE_PET_BASE_SCALE,
+    });
 
     this.coreChargeRingSprite = new Sprite(this.tex('fx_ring_shockwave'));
     this.coreChargeRingSprite.anchor.set(0.5);
@@ -656,7 +730,7 @@ export class BattleScene {
     this.coreChargeFlareSprite.blendMode = 'add';
     this.coreChargeFlareSprite.visible = false;
 
-    // Q-Chibi Vanguard Hero standing firmly on bastion platform center (270, 810)
+    // Q-Chibi Vanguard Hero multi-part skeletal rig standing firmly on bastion platform center (270, 810)
     this.heroShadowSprite = new Sprite(this.tex('shadow_ellipse'));
     this.heroShadowSprite.anchor.set(0.5);
     this.heroShadowSprite.position.set(HERO_X, HERO_Y + 42);
@@ -664,10 +738,13 @@ export class BattleScene {
     this.heroShadowSprite.height = 30;
     this.heroShadowSprite.alpha = 0.72;
 
-    this.heroSprite = new Sprite(this.tex('hero_standard_rifle'));
-    this.heroSprite.anchor.set(0.5, 0.56);
-    this.heroSprite.position.set(HERO_X, HERO_Y);
-    this.heroSprite.scale.set(HERO_BASE_SCALE);
+    this.heroRig = new HeroRig({
+      textures: this.sheet.textures,
+      skinId: this.currentGunSkin,
+      x: HERO_X,
+      y: HERO_Y,
+      scale: HERO_BASE_SCALE,
+    });
 
     this.heroShoulderLight = new Sprite(this.tex('fx_glow_soft'));
     this.heroShoulderLight.anchor.set(0.5);
@@ -702,11 +779,11 @@ export class BattleScene {
       this.coreShadowSprite,
       this.coreGroundLightSprite,
       this.coreAuraSprite,
-      this.corePetSprite,
+      this.corePetRig.root,
       this.coreChargeRingSprite,
       this.coreChargeFlareSprite,
       this.heroShadowSprite,
-      this.heroSprite,
+      this.heroRig.root,
       this.heroShoulderLight,
       this.shellLayer,
       this.muzzleGlowSprite,
@@ -832,6 +909,16 @@ export class BattleScene {
     this.backdropOffsetY = (ch - LOGICAL_VIEWPORT.height * this.backdropScale) * 0.5;
     this.backdropLayer.scale.set(this.backdropScale);
     this.backdropLayer.position.set(this.backdropOffsetX, this.backdropOffsetY);
+
+    // PixiJS v8 applies container.worldTransform to filterArea; map full viewport into worldContainer local space
+    this.localScreenFilterArea.x = -this.worldOffsetX / this.worldScale;
+    this.localScreenFilterArea.y = -this.worldOffsetY / this.worldScale;
+    this.localScreenFilterArea.width = cw / this.worldScale;
+    this.localScreenFilterArea.height = ch / this.worldScale;
+    this.worldContainer.filterArea = this.localScreenFilterArea;
+    if (this.shaderSuite.bloom) {
+      this.additiveFxLayer.filterArea = this.localScreenFilterArea;
+    }
   }
 
   render(snapshot: BattleSnapshot, events: readonly BattleEvent[], frameDtMs: number): void {
@@ -841,16 +928,17 @@ export class BattleScene {
     this.clockMs += dtMs;
     this.renderSeq += 1;
 
-    // 1. Sync wall, Vanguard hero, core companion pet, entities, projectiles, hazards
+    // 1. Sync wall, Vanguard hero rig, core companion pet rig, entities, projectiles, hazards
     this.syncWall(snapshot, dtMs);
-    this.syncHeroAndCorePet(snapshot, dtMs, dtSec);
+    this.syncHeroAndCorePet(snapshot, dtMs);
     this.syncEnemies(snapshot.enemies, dtMs);
     this.syncProjectiles(snapshot.projectiles, dtMs);
     this.syncHazards(snapshot.hazards, dtMs, dtSec);
     this.syncFocusReticle(snapshot, dtSec);
 
-    // 2. Consume frame-batched BattleEvents
+    // 2. Consume frame-batched BattleEvents BEFORE recycling dead EnemyVisuals (pixel-accurate death handoff)
     this.consumeEvents(events);
+    this.recycleUnseenEnemies(this.renderSeq);
 
     // 3. Flush matured 150ms DoT damage windows
     const duePopups = this.aggregator.flushDue(this.clockMs);
@@ -858,18 +946,22 @@ export class BattleScene {
       this.spawnDamageText(duePopups[i]!);
     }
 
-    // 4. Advance transient VFX & physics pools (zero GC)
+    // 4. Advance transient VFX, skeletal death pool, flipbooks, shaders & physics pools (zero GC)
+    this.deathAnimPool.update(dtMs, this.boundDeathParticleEmit);
+    this.normalFlipbookPool.update(dtMs);
+    this.addFlipbookPool.update(dtMs);
     this.updateDecals(dtMs);
     this.updateGroundLights(dtMs);
     this.updateShellCasings(dtMs, dtSec);
     this.updateEmpPillars(dtMs);
     this.updateArcs(dtMs);
-    this.updateRings(dtMs, dtSec);
+    this.updateRings(dtMs);
     this.updateImpactGlows(dtMs);
     this.updateParticles(dtMs, dtSec);
     this.updateAmbientParticles(dtSec);
     this.updateDamageTexts(dtMs);
     this.updateOverlaysAndShake(dtMs);
+    this.updateShaders(dtMs);
 
     // Explicitly render frame (caller drives RAF loop)
     this.app.render();
@@ -883,6 +975,20 @@ export class BattleScene {
     window.removeEventListener('resize', this.boundResize);
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
+
+    // Detach GPU filters before destroying shader suite & scene hierarchy
+    this.worldContainer.filters = null;
+    this.additiveFxLayer.filters = null;
+    this.tornadoLayer.filters = null;
+
+    this.heroRig.destroy();
+    this.corePetRig.destroy();
+    this.bossRig.destroy();
+    this.deathAnimPool.destroy();
+    this.normalFlipbookPool.destroy();
+    this.addFlipbookPool.destroy();
+    this.shaderSuite.destroy();
+
     this.app.destroy(
       { removeView: true },
       { children: true, texture: false, textureSource: false },
@@ -953,9 +1059,8 @@ export class BattleScene {
       });
     }
 
-    // Pre-allocate shockwave rings, volumetric explosion clouds & white-hot core flash
+    // Pre-allocate shockwave rings & white-hot core flash (8-frame clouds & 4-frame ice bursts run in VfxFlipbookPool)
     const ringTex = this.tex('fx_ring_shockwave');
-    const cloudTex = this.tex('fx_explosion_glow');
     const softGlowTex = this.tex('fx_glow_soft');
     for (let i = 0; i < RING_POOL_SIZE; i++) {
       const ring = new Sprite(ringTex);
@@ -963,34 +1068,25 @@ export class BattleScene {
       ring.blendMode = 'add';
       ring.visible = false;
 
-      const cloud = new Sprite(cloudTex);
-      cloud.anchor.set(0.5);
-      cloud.blendMode = 'normal';
-      cloud.visible = false;
-
       const flash = new Sprite(softGlowTex);
       flash.anchor.set(0.5);
       flash.blendMode = 'add';
       flash.tint = 0xffffff;
       flash.visible = false;
 
-      this.additiveFxLayer.addChild(cloud, ring, flash);
+      this.additiveFxLayer.addChild(ring, flash);
       this.ringPool.push({
         ring,
-        cloud,
         flash,
         lifeMs: 0,
-        maxLifeMs: 450,
+        maxLifeMs: 360,
         startScale: 0.25,
         endScale: 1.15,
-        cloudBaseScale: 1.0,
         flashBaseScale: 1.0,
-        cloudVRot: 0,
       });
     }
 
-    // Pre-allocate sky-falling EMP lightning pillars (emp_strike)
-    const empPillarTex = this.tex('fx_emp_pillar');
+    // Pre-allocate EMP ground ionization spots & perspective ground shock rings (4-frame sky bolt runs in addFlipbookPool)
     for (let i = 0; i < EMP_PILLAR_POOL_SIZE; i++) {
       const groundSpot = new Sprite(softGlowTex);
       groundSpot.anchor.set(0.5);
@@ -1009,32 +1105,15 @@ export class BattleScene {
       ringContainer.addChild(groundRing);
       this.groundHazardLayer.addChild(ringContainer);
 
-      const pillar = new Sprite(empPillarTex);
-      pillar.anchor.set(0.5, 0.91);
-      pillar.blendMode = 'add';
-      pillar.visible = false;
-
-      const coreFlash = new Sprite(empPillarTex);
-      coreFlash.anchor.set(0.5, 0.91);
-      coreFlash.blendMode = 'add';
-      coreFlash.tint = 0xe0f2fe;
-      coreFlash.visible = false;
-
-      this.additiveFxLayer.addChild(pillar, coreFlash);
       this.empPillarPool.push({
-        pillar,
-        coreFlash,
         groundSpot,
         ringContainer,
         groundRing,
         lifeMs: 0,
-        maxLifeMs: 240,
+        maxLifeMs: 260,
         targetX: 0,
         targetY: 0,
-        baseScaleX: 1,
-        baseScaleY: 1,
         ringTargetScale: 1,
-        strobeSeed: i * 1.37,
       });
     }
 
@@ -1258,6 +1337,13 @@ export class BattleScene {
     const body = new Sprite(this.tex('walker_0'));
     body.anchor.set(0.5, 0.72);
 
+    const bossRageGlow = new Sprite(this.tex('fx_glow_soft'));
+    bossRageGlow.anchor.set(0.5, 0.65);
+    bossRageGlow.blendMode = 'add';
+    bossRageGlow.tint = 0xff3b30;
+    bossRageGlow.alpha = 0;
+    bossRageGlow.visible = false;
+
     const hitFlash = new Sprite(this.tex('walker_0'));
     hitFlash.anchor.set(0.5, 0.72);
     hitFlash.blendMode = 'add';
@@ -1306,6 +1392,7 @@ export class BattleScene {
     shieldFill.visible = false;
 
     container.addChild(
+      bossRageGlow,
       body,
       hitFlash,
       iceOverlay,
@@ -1327,6 +1414,7 @@ export class BattleScene {
       container,
       body,
       hitFlash,
+      bossRageGlow,
       iceOverlay,
       burnOverlay,
       shockOverlay,
@@ -1403,101 +1491,79 @@ export class BattleScene {
     }
   }
 
-  private syncHeroAndCorePet(snapshot: BattleSnapshot, dtMs: number, dtSec: number): void {
-    // 1. Q-Chibi Vanguard Hero skin sync
+  private syncMuzzleAndFireLights(): void {
+    const weaponAim = this.heroRig.getWeaponAimRad();
+    const muzzleVisible = this.muzzleFlashMs > 0;
+    this.muzzleFlashSprite.visible = muzzleVisible;
+    this.muzzleGlowSprite.visible = muzzleVisible;
+    if (muzzleVisible) {
+      const muzzle = this.heroRig.getMuzzleLogicalPos(this.tmpVec);
+      const t = this.muzzleFlashMs / 60;
+      this.muzzleFlashSprite.position.set(muzzle.x, muzzle.y);
+      this.muzzleFlashSprite.rotation = weaponAim;
+      this.muzzleFlashSprite.scale.set(0.58 + t * 0.34);
+      this.muzzleFlashSprite.alpha = Math.min(1, t * 1.45);
+
+      this.muzzleGlowSprite.position.set(muzzle.x, muzzle.y);
+      this.muzzleGlowSprite.scale.set(0.45 + t * 0.42);
+      this.muzzleGlowSprite.alpha = Math.min(0.85, t * 0.95);
+    }
+
+    const lt = this.heroFireLightMs / HERO_FIRE_LIGHT_MS;
+    const lit = lt > 0;
+    this.heroFireDeckLight.visible = lit;
+    this.heroShoulderLight.visible = lit;
+    if (lit) {
+      const curve = lt * lt * 0.35 + lt * 0.65;
+      this.heroFireDeckLight.position.set(
+        HERO_X + Math.sin(weaponAim) * 14,
+        HERO_Y + 24,
+      );
+      this.heroFireDeckLight.width = 180 + curve * 40;
+      this.heroFireDeckLight.height = 80 + curve * 18;
+      this.heroFireDeckLight.alpha = curve * 0.48;
+
+      const pivotPos = this.heroRig.getBoneLogicalPos('weapon_pivot', this.tmpVec);
+      if (pivotPos) {
+        this.heroShoulderLight.position.set(pivotPos.x, pivotPos.y);
+      } else {
+        this.heroShoulderLight.position.set(HERO_X + 12, HERO_Y - 12);
+      }
+      this.heroShoulderLight.scale.set(0.54 + curve * 0.24);
+      this.heroShoulderLight.alpha = curve * 0.42;
+    }
+  }
+
+  private syncHeroAndCorePet(snapshot: BattleSnapshot, dtMs: number): void {
+    // 1. Q-Chibi Vanguard Hero 3-bone skeletal rig sync (legs locked 0°, torso ±18°, weapon ±38° + -10px axial recoil)
     if (snapshot.turretSkinId !== this.currentGunSkin) {
       this.currentGunSkin = snapshot.turretSkinId;
-      this.heroSprite.texture = this.tex(`hero_${snapshot.turretSkinId}`);
+      this.heroRig.setWeaponSkin(snapshot.turretSkinId);
     }
+    this.heroRig.setAimAngle(snapshot.turretAngle);
+    this.heroRig.update(dtMs);
 
-    // Smooth aim tracking (clamped to ±30° so human hero never twists unnaturally)
-    const targetAngle = Number.isFinite(snapshot.turretAngle)
-      ? snapshot.turretAngle
-      : -Math.PI / 2;
-    const diff = wrapAngleDiff(this.turretVisualAngle, targetAngle);
-    this.turretVisualAngle += diff * Math.min(1, dtSec * 18);
-
-    const aimOffset = wrapAngleDiff(-Math.PI / 2, this.turretVisualAngle);
-    const heroRot = Math.max(
-      -HERO_MAX_AIM_ROT,
-      Math.min(HERO_MAX_AIM_ROT, aimOffset * 0.68),
-    );
-    this.heroVisualRot = heroRot;
-
-    // Crisp recoil kickback + breathing squash recovery
-    this.heroRecoil = Math.max(0, this.heroRecoil - dtSec * 46);
-    const recoilT = Math.min(1, this.heroRecoil / 9);
-    const recoilY = this.heroRecoil * 0.9;
-    const recoilX = -Math.sin(heroRot) * this.heroRecoil * 0.35;
-    const idleBreath = Math.sin(this.clockMs * 0.0042) * 0.014;
-
-    this.heroSprite.position.set(HERO_X + recoilX, HERO_Y + recoilY);
-    this.heroSprite.rotation = heroRot;
-    this.heroSprite.scale.set(
-      HERO_BASE_SCALE * (1 + recoilT * 0.055),
-      HERO_BASE_SCALE * (1 + idleBreath - recoilT * 0.065),
-    );
-    this.heroShadowSprite.position.set(HERO_X + recoilX * 0.4, HERO_Y + 42);
+    const gunBone = this.heroRig.getBone('gun');
+    const recoilT = gunBone ? Math.max(0, Math.min(1, gunBone.currentPose.y / 10)) : 0;
+    this.heroShadowSprite.position.set(HERO_X, HERO_Y + 42);
     this.heroShadowSprite.scale.set(1 + recoilT * 0.04, 1);
 
-    // Gun barrel muzzle flash + warm/elemental additive light bloom
+    // Advance gun barrel muzzle flash & dynamic gunfire lights synced to exact HeroRig muzzle bone
     if (this.muzzleFlashMs > 0) {
       this.muzzleFlashMs = Math.max(0, this.muzzleFlashMs - dtMs);
-      const visible = this.muzzleFlashMs > 0;
-      this.muzzleFlashSprite.visible = visible;
-      this.muzzleGlowSprite.visible = visible;
-      if (visible) {
-        const local = HERO_MUZZLE_LOCAL_OFFSET[this.currentGunSkin];
-        const cosH = Math.cos(heroRot);
-        const sinH = Math.sin(heroRot);
-        const mx = HERO_X + recoilX + (local.dx * cosH - local.dy * sinH);
-        const my = HERO_Y + recoilY + (local.dx * sinH + local.dy * cosH);
-        const t = this.muzzleFlashMs / 60;
-
-        this.muzzleFlashSprite.position.set(mx, my);
-        this.muzzleFlashSprite.rotation = this.turretVisualAngle + Math.PI / 2;
-        this.muzzleFlashSprite.scale.set(0.58 + t * 0.34);
-        this.muzzleFlashSprite.alpha = Math.min(1, t * 1.45);
-
-        this.muzzleGlowSprite.position.set(mx, my);
-        this.muzzleGlowSprite.scale.set(0.45 + t * 0.42);
-        this.muzzleGlowSprite.alpha = Math.min(0.85, t * 0.95);
-      }
     }
-
-    // Dynamic gunfire additive warm light on defense deck & hero shoulder
     if (this.heroFireLightMs > 0) {
       this.heroFireLightMs = Math.max(0, this.heroFireLightMs - dtMs);
-      const lt = this.heroFireLightMs / HERO_FIRE_LIGHT_MS;
-      const lit = lt > 0;
-      this.heroFireDeckLight.visible = lit;
-      this.heroShoulderLight.visible = lit;
-      if (lit) {
-        const curve = lt * lt * 0.35 + lt * 0.65;
-        this.heroFireDeckLight.position.set(
-          HERO_X + recoilX * 0.4 + Math.sin(heroRot) * 14,
-          HERO_Y + 24,
-        );
-        this.heroFireDeckLight.width = 180 + curve * 40;
-        this.heroFireDeckLight.height = 80 + curve * 18;
-        this.heroFireDeckLight.alpha = curve * 0.48;
-
-        this.heroShoulderLight.position.set(
-          HERO_X + recoilX + 11 * Math.cos(heroRot) + 12 * Math.sin(heroRot),
-          HERO_Y + recoilY - 12,
-        );
-        this.heroShoulderLight.scale.set(0.54 + curve * 0.24);
-        this.heroShoulderLight.alpha = curve * 0.42;
-      }
     }
+    this.syncMuzzleAndFireLights();
 
-    // 2. Floating Core Companion Pet sync + persistent elemental ground light + directional charge halo
+    // 2. Floating Core Companion Pet skeletal rig sync (figure-8 float + spinning rings/bucklers + surge lunge)
     const coreId = snapshot.equippedCoreId;
     if (coreId !== this.currentCoreId) {
       this.currentCoreId = coreId;
+      this.corePetRig.setCore(coreId);
       if (coreId) {
-        const tint = CORE_AURA_TINT[coreId];
-        this.corePetSprite.texture = this.tex(coreId);
+        const tint = CORE_PET_AURA_TINT[coreId];
         this.coreAuraSprite.tint = tint;
         this.coreGroundLightSprite.tint = tint;
         this.coreChargeRingSprite.tint = tint;
@@ -1506,88 +1572,74 @@ export class BattleScene {
     }
 
     const hasCore = coreId !== null;
-    this.corePetSprite.visible = hasCore;
     this.coreAuraSprite.visible = hasCore;
     this.coreShadowSprite.visible = hasCore;
     this.coreGroundLightSprite.visible = hasCore;
     if (!hasCore) {
       this.coreChargeRingSprite.visible = false;
       this.coreChargeFlareSprite.visible = false;
+      return;
     }
 
-    if (hasCore) {
-      const hoverSin = Math.sin(this.clockMs * 0.0046);
-      const hoverY = hoverSin * 5.5;
-      const swayX = Math.cos(this.clockMs * 0.0026) * 2.5;
-      const breathe = 1 + Math.sin(this.clockMs * 0.0068) * 0.028;
+    this.corePetRig.update(dtMs);
+    const petPos = this.corePetRig.getLogicalPos(this.tmpVec);
+    const petX = petPos.x;
+    const petY = petPos.y;
+    const surge = this.corePetRig.surgeFactor;
+    const liftNorm = Math.max(-1, Math.min(1, (CORE_PET_Y - petY) / 14));
+    const hoverPulse = Math.sin(this.clockMs * 0.0046);
 
-      let pulseBoost = 0;
-      if (this.corePulseMs > 0) {
-        this.corePulseMs = Math.max(0, this.corePulseMs - dtMs);
-        const p = 1 - this.corePulseMs / this.corePulseMaxMs;
-        pulseBoost = Math.sin(p * Math.PI) * this.corePulseStrength;
+    const auraScale = 0.68 + 0.08 * Math.sin(this.clockMs * 0.006) + surge * 0.65;
+    this.coreAuraSprite.position.set(petX, petY + 2);
+    this.coreAuraSprite.scale.set(auraScale);
+    this.coreAuraSprite.alpha = Math.min(0.95, 0.36 + 0.12 * hoverPulse + surge * 0.56);
+
+    // Shadow contracts subtly as pet rises/surges; persistent elemental ground light glows warmly on the deck
+    const shadowScale = Math.max(0.74, 1 - liftNorm * 0.12 - surge * 0.08);
+    this.coreShadowSprite.position.set(petX, CORE_PET_Y + 38);
+    this.coreShadowSprite.scale.set(shadowScale);
+    this.coreShadowSprite.alpha = Math.max(0.24, 0.48 - liftNorm * 0.08);
+
+    this.coreGroundLightSprite.position.set(petX, CORE_PET_Y + 36);
+    this.coreGroundLightSprite.width = (88 + surge * 44) * (1 - liftNorm * 0.05);
+    this.coreGroundLightSprite.height = (36 + surge * 20) * (1 - liftNorm * 0.05);
+    this.coreGroundLightSprite.alpha = Math.min(
+      0.84,
+      0.34 - liftNorm * 0.05 + surge * 0.42,
+    );
+
+    // Directional elemental skill-cast charge halo aiming toward skill target
+    if (this.coreChargeMs > 0) {
+      this.coreChargeMs = Math.max(0, this.coreChargeMs - dtMs);
+      const active = this.coreChargeMs > 0;
+      this.coreChargeRingSprite.visible = active;
+      this.coreChargeFlareSprite.visible = active;
+      if (active) {
+        const p = 1 - this.coreChargeMs / this.coreChargeMaxMs;
+        const ease = 1 - (1 - p) * (1 - p);
+        const dirX = Math.cos(this.coreChargeAngle);
+        const dirY = Math.sin(this.coreChargeAngle);
+
+        const ringScale = 0.28 + ease * 0.52;
+        this.coreChargeRingSprite.position.set(
+          petX + dirX * (8 + ease * 20),
+          petY + dirY * (8 + ease * 20),
+        );
+        this.coreChargeRingSprite.rotation = this.coreChargeAngle + Math.PI / 2;
+        this.coreChargeRingSprite.scale.set(ringScale, ringScale * 0.56);
+        this.coreChargeRingSprite.alpha = (1 - p) * 0.92;
+
+        this.coreChargeFlareSprite.position.set(
+          petX + dirX * (16 + ease * 28),
+          petY + dirY * (16 + ease * 28),
+        );
+        this.coreChargeFlareSprite.rotation = this.coreChargeAngle;
+        this.coreChargeFlareSprite.scale.set(0.42 + ease * 0.78, 0.2 * (1 - p * 0.35));
+        this.coreChargeFlareSprite.alpha = Math.sin(p * Math.PI) * 0.88;
       }
-
-      const petY = CORE_PET_Y + hoverY - pulseBoost * 10;
-      const petX = CORE_PET_X + swayX;
-      const petScale = CORE_PET_BASE_SCALE * breathe * (1 + pulseBoost * 0.32);
-
-      this.corePetSprite.position.set(petX, petY);
-      this.corePetSprite.scale.set(petScale);
-      this.corePetSprite.rotation = Math.sin(this.clockMs * 0.0032) * 0.07;
-
-      const auraScale = 0.68 + 0.08 * Math.sin(this.clockMs * 0.006) + pulseBoost * 0.65;
-      this.coreAuraSprite.position.set(petX, petY + 2);
-      this.coreAuraSprite.scale.set(auraScale);
-      this.coreAuraSprite.alpha = Math.min(0.95, 0.36 + 0.12 * hoverSin + pulseBoost * 0.56);
-
-      // Shadow contracts subtly as pet rises; persistent elemental ground light glows warmly on the deck
-      const shadowScale = 1 - hoverSin * 0.1 - pulseBoost * 0.14;
-      this.coreShadowSprite.position.set(petX, CORE_PET_Y + 38);
-      this.coreShadowSprite.scale.set(shadowScale);
-      this.coreShadowSprite.alpha = 0.48 - hoverSin * 0.08;
-
-      this.coreGroundLightSprite.position.set(petX, CORE_PET_Y + 36);
-      this.coreGroundLightSprite.width = (88 + pulseBoost * 44) * (1 - hoverSin * 0.06);
-      this.coreGroundLightSprite.height = (36 + pulseBoost * 20) * (1 - hoverSin * 0.06);
-      this.coreGroundLightSprite.alpha = Math.min(
-        0.84,
-        0.34 - hoverSin * 0.06 + pulseBoost * 0.42,
-      );
-
-      // Directional elemental skill-cast charge halo aiming toward skill target
-      if (this.coreChargeMs > 0) {
-        this.coreChargeMs = Math.max(0, this.coreChargeMs - dtMs);
-        const active = this.coreChargeMs > 0;
-        this.coreChargeRingSprite.visible = active;
-        this.coreChargeFlareSprite.visible = active;
-        if (active) {
-          const p = 1 - this.coreChargeMs / this.coreChargeMaxMs;
-          const ease = 1 - (1 - p) * (1 - p);
-          const dirX = Math.cos(this.coreChargeAngle);
-          const dirY = Math.sin(this.coreChargeAngle);
-
-          const ringScale = 0.28 + ease * 0.52;
-          this.coreChargeRingSprite.position.set(
-            petX + dirX * (8 + ease * 20),
-            petY + dirY * (8 + ease * 20),
-          );
-          this.coreChargeRingSprite.rotation = this.coreChargeAngle + Math.PI / 2;
-          this.coreChargeRingSprite.scale.set(ringScale, ringScale * 0.56);
-          this.coreChargeRingSprite.alpha = (1 - p) * 0.92;
-
-          this.coreChargeFlareSprite.position.set(
-            petX + dirX * (16 + ease * 28),
-            petY + dirY * (16 + ease * 28),
-          );
-          this.coreChargeFlareSprite.rotation = this.coreChargeAngle;
-          this.coreChargeFlareSprite.scale.set(0.42 + ease * 0.78, 0.2 * (1 - p * 0.35));
-          this.coreChargeFlareSprite.alpha = Math.sin(p * Math.PI) * 0.88;
-        }
-      } else {
-        this.coreChargeRingSprite.visible = false;
-        this.coreChargeFlareSprite.visible = false;
-      }
+    } else {
+      this.coreChargeRingSprite.visible = false;
+      this.coreChargeFlareSprite.visible = false;
     }
   }
 
@@ -1598,11 +1650,10 @@ export class BattleScene {
     targetY?: number,
   ): void {
     if (!this.currentCoreId) return;
-    this.corePulseMaxMs = strength >= 0.8 ? 440 : 280;
-    this.corePulseMs = Math.max(this.corePulseMs, this.corePulseMaxMs);
-    this.corePulseStrength = Math.max(this.corePulseStrength, strength);
-    const petX = this.corePetSprite.x;
-    const petY = this.corePetSprite.y;
+    this.corePetRig.triggerSkillSurge(strength);
+    const petPos = this.corePetRig.getLogicalPos(this.tmpVec);
+    const petX = petPos.x;
+    const petY = petPos.y;
     if (targetX !== undefined && targetY !== undefined) {
       const dx = targetX - petX;
       const dy = targetY - petY;
@@ -1648,6 +1699,7 @@ export class BattleScene {
 
   private syncEnemies(enemies: readonly EnemySnapshot[], dtMs: number): void {
     const seq = this.renderSeq;
+    let bossFoundThisFrame = false;
 
     for (let i = 0; i < enemies.length; i++) {
       const e = enemies[i]!;
@@ -1700,9 +1752,8 @@ export class BattleScene {
       vis.container.visible = true;
       vis.container.position.set(e.x, e.y + hoverOffset);
       vis.container.zIndex = e.y;
-      vis.body.scale.set(sx, sy);
 
-      // Subtle tint modulation for freeze/slow
+      // Base tint modulation for freeze/slow
       if (e.freezeRemaining > 0) {
         vis.body.tint = 0xbae6fd;
       } else if (e.slowRemaining > 0) {
@@ -1711,12 +1762,51 @@ export class BattleScene {
         vis.body.tint = 0xffffff;
       }
 
-      // 60ms Additive Hit Flash (zero filter / zero draw-call break!)
+      // Overlay BossRig stomp/hover/enrage crimson tremor/slam onto active Boss visual
+      const bossKind = e.isBoss ? asBossId(e.kind) : null;
+      if (bossKind) {
+        bossFoundThisFrame = true;
+        if (this.activeBossId !== e.id) {
+          this.activeBossId = e.id;
+          this.activeBossKind = bossKind;
+          this.lastBossShieldHp = e.shieldHp;
+          this.bossRig.reset(bossKind);
+        } else {
+          if (this.activeBossKind !== bossKind) {
+            this.activeBossKind = bossKind;
+            this.bossRig.setBoss(bossKind);
+          }
+          if (e.shieldHp > 0 && this.lastBossShieldHp <= 0) {
+            this.bossRig.triggerSlam();
+          }
+          this.lastBossShieldHp = e.shieldHp;
+        }
+        this.lastBossX = e.x;
+        this.lastBossY = e.y;
+        this.bossRig.setHpRatio(e.hp / Math.max(1, e.maxHp));
+        this.bossRig.update(dtMs);
+
+        vis.bossRageGlow.position.set(0, -targetDiameter * 0.14);
+        vis.bossRageGlow.scale.set((targetDiameter * 1.48) / 128);
+        this.bossRig.applyToVisual(vis.body, sx, sy, 0, 0, vis.bossRageGlow);
+        if (e.freezeRemaining > 0) {
+          vis.body.tint = 0xbae6fd;
+        }
+      } else {
+        vis.body.position.set(0, 0);
+        vis.body.rotation = 0;
+        vis.body.scale.set(sx, sy);
+        vis.bossRageGlow.visible = false;
+      }
+
+      // 60ms Additive Hit Flash (zero filter / zero draw-call break; mirrors BossRig transform)
       if (vis.hitFlashMs > 0) {
         vis.hitFlashMs = Math.max(0, vis.hitFlashMs - dtMs);
         vis.hitFlash.visible = vis.hitFlashMs > 0;
         vis.hitFlash.texture = frameTex;
-        vis.hitFlash.scale.set(sx, sy);
+        vis.hitFlash.position.set(vis.body.x, vis.body.y);
+        vis.hitFlash.rotation = vis.body.rotation;
+        vis.hitFlash.scale.set(vis.body.scale.x, vis.body.scale.y);
         vis.hitFlash.alpha = (vis.hitFlashMs / 60) * 0.85;
       } else {
         vis.hitFlash.visible = false;
@@ -1787,11 +1877,22 @@ export class BattleScene {
       }
     }
 
-    // Recycle enemies no longer present in snapshot
+    if (!bossFoundThisFrame && this.activeBossId !== null) {
+      this.activeBossId = null;
+      this.activeBossKind = null;
+      this.lastBossShieldHp = 0;
+    }
+  }
+
+  private recycleUnseenEnemies(seq: number): void {
+    // Recycle enemies no longer present in snapshot (invoked right after consumeEvents so enemy_killed captures live visuals)
     for (const [id, vis] of this.activeEnemies) {
       if (vis.seenTick !== seq) {
         vis.container.visible = false;
         vis.shadow.visible = false;
+        vis.bossRageGlow.visible = false;
+        vis.body.position.set(0, 0);
+        vis.body.rotation = 0;
         this.activeEnemies.delete(id);
         this.freeEnemies.push(vis);
       }
@@ -2294,27 +2395,25 @@ export class BattleScene {
         const isFire = h.kind === 'fire_tornado';
         const isIce = h.kind === 'blizzard_vortex';
         const frames = isFire
-          ? FIRE_TORNADO_FRAMES
+          ? this.fireTornadoTextures
           : isIce
-            ? BLIZZARD_VORTEX_FRAMES
-            : CYCLONE_FRAMES;
+            ? this.blizzardVortexTextures
+            : this.cycloneTextures;
 
-        // 4-beat high-frequency wave frame swap + micro-mirror breathing (NO flat disc rotation!)
-        const beat = Math.floor(this.clockMs / 85 + h.id) % 4;
-        const frameIdx = beat & 1;
-        const mirror = beat < 2 ? 1 : -1;
+        // Smooth 6-frame 3D helical funnel cycle at 16 fps (62.5ms/frame) + GPU EnergyFlow heat refraction
+        const frameIdx = Math.floor(this.clockMs / TORNADO_FRAME_MS + h.id * 1.7) % frames.length;
         const breathe = Math.sin(this.clockMs * 0.013 + h.id * 1.3);
         const targetH = Math.max(156, h.radius * 2.18);
-        const baseScale = targetH / 208;
+        const baseScale = targetH / 192;
 
-        tv.funnel.texture = this.tex(frames[frameIdx]!);
+        tv.funnel.texture = frames[frameIdx]!;
         tv.funnel.visible = true;
         tv.funnel.position.set(h.x, h.y + 8);
         tv.funnel.zIndex = h.y;
-        tv.funnel.rotation = Math.sin(this.clockMs * 0.0042 + h.id * 1.7) * 0.085;
+        tv.funnel.rotation = Math.sin(this.clockMs * 0.0042 + h.id * 1.7) * 0.065;
         tv.funnel.scale.set(
-          mirror * baseScale * (1 + 0.072 * breathe),
-          baseScale * (1 - 0.042 * breathe),
+          baseScale * (1 + 0.055 * breathe),
+          baseScale * (1 - 0.032 * breathe),
         );
         tv.funnel.alpha = fadeAlpha * 0.98;
 
@@ -2592,6 +2691,10 @@ export class BattleScene {
       }
     }
 
+    if (this.shaderSuite.energyFlow) {
+      this.shaderSuite.energyFlow.enabled = tornadoIdx > 0;
+    }
+
     for (let i = tornadoIdx; i < this.tornadoPool.length; i++) {
       const tv = this.tornadoPool[i]!;
       tv.funnel.visible = false;
@@ -2645,7 +2748,8 @@ export class BattleScene {
       const ev = events[i]!;
       switch (ev.type) {
         case 'gun_fire': {
-          this.heroRecoil = ev.barrage ? 9 : 5.5;
+          this.heroRig.triggerFire(Boolean(ev.barrage));
+          this.heroRig.update(0);
           this.muzzleFlashMs = 60;
           this.heroFireLightMs = HERO_FIRE_LIGHT_MS;
           this.muzzleFrame = (this.muzzleFrame + 1) % 2;
@@ -2658,11 +2762,12 @@ export class BattleScene {
           this.muzzleGlowSprite.tint = lightTint;
           this.heroFireDeckLight.tint = lightTint;
           this.heroShoulderLight.tint = lightTint;
+          this.syncMuzzleAndFireLights();
 
-          // Eject gleaming brass shell casing(s) to the right onto the defense deck
-          this.spawnShellCasing(this.heroVisualRot);
+          // Eject gleaming brass shell casing(s) from exact HeroRig breech anchor onto defense deck
+          this.spawnShellCasing();
           if (ev.barrage || ev.skinId === 'twin_gatling') {
-            this.spawnShellCasing(this.heroVisualRot);
+            this.spawnShellCasing();
           }
           break;
         }
@@ -2690,6 +2795,17 @@ export class BattleScene {
               vis.squashT = 1.0;
             }
           }
+          if (
+            this.activeBossId !== null &&
+            ev.enemyId === this.activeBossId &&
+            !ev.dot &&
+            !ev.blocked &&
+            !ev.immune &&
+            (ev.crit || ev.execute || ev.source !== 'gun' || this.clockMs - this.lastBossHitRigMs >= 160)
+          ) {
+            this.lastBossHitRigMs = this.clockMs;
+            this.bossRig.triggerHit();
+          }
           const popup = this.aggregator.push(ev, this.clockMs);
           if (popup) {
             this.spawnDamageText(popup);
@@ -2712,23 +2828,66 @@ export class BattleScene {
           for (let j = 0; j < pending.length; j++) {
             this.spawnDamageText(pending[j]!);
           }
-          this.spawnDeathParticles(ev.x, ev.y, ev.element, ev.wasFrozen, ev.isBoss);
+
+          // Capture live EnemyVisual sprite texture/transform BEFORE recycleUnseenEnemies runs
+          const vis = this.activeEnemies.get(ev.enemyId);
+          const deathTex = vis
+            ? vis.body.texture
+            : this.tex(ev.kind === 'lava_orb' ? LAVA_ORB_FRAMES[0] : `${ev.kind}_0`);
+          const deathX = vis ? vis.container.x + vis.body.x : ev.x;
+          const deathY = vis ? vis.container.y + vis.body.y : ev.y;
+          let deathScaleX: number;
+          let deathScaleY: number;
+          if (vis) {
+            deathScaleX = vis.body.scale.x;
+            deathScaleY = vis.body.scale.y;
+          } else {
+            const depthT = Math.max(0, Math.min(1, ev.y / WALL_Y));
+            const fallbackScale = (ev.isBoss ? 0.95 : 0.62) * (0.84 + depthT * 0.2);
+            deathScaleX = fallbackScale;
+            deathScaleY = fallbackScale;
+          }
+          const dxFromHero = deathX - HERO_X;
+          const knockbackDirX =
+            Math.abs(dxFromHero) > 10
+              ? Math.max(-1, Math.min(1, dxFromHero / 180))
+              : undefined;
+
+          this.deathAnimPool.spawn({
+            texture: deathTex,
+            x: deathX,
+            y: deathY,
+            scaleX: deathScaleX,
+            scaleY: deathScaleY,
+            element: ev.element,
+            wasFrozen: ev.wasFrozen,
+            isBoss: ev.isBoss,
+            ...(knockbackDirX !== undefined ? { knockbackDirX } : {}),
+          });
+
           if (ev.isBoss) {
-            this.spawnExplosionRing(ev.x, ev.y, 130, 'fire');
-            this.spawnImpactGlow(ev.x, ev.y, 'fire', 2.1, 360);
+            const bossElem: ElementType = ev.wasFrozen || ev.element === 'ice' ? 'ice' : 'fire';
+            this.spawnDeathParticles(ev.x, ev.y, ev.element, ev.wasFrozen, true);
+            this.spawnExplosionFlipbook(ev.x, ev.y, 130, bossElem, true);
+            this.spawnExplosionRing(ev.x, ev.y, 130, bossElem);
+            this.spawnImpactGlow(ev.x, ev.y, bossElem, 2.1, 360);
             this.spawnGroundDecal(
               ev.x,
               ev.y,
               118,
-              ev.wasFrozen || ev.element === 'ice' ? 'frost' : 'scorch',
+              bossElem === 'ice' ? 'frost' : 'scorch',
               true,
             );
-            this.spawnGroundLight(ev.x, ev.y, 'fire', 220, 0.72, 460);
+            this.spawnGroundLight(ev.x, ev.y, bossElem, 220, 0.72, 460);
+            this.triggerShockwave(ev.x, ev.y, 1.15);
             this.addShake(8);
+          } else if (!ev.wasFrozen && (ev.element === 'physical' || ev.element === 'wind')) {
+            this.spawnHitSparks(ev.x, ev.y, ev.element, 3);
           }
           break;
         }
         case 'explosion': {
+          this.spawnExplosionFlipbook(ev.x, ev.y, ev.radius, ev.element, Boolean(ev.big));
           this.spawnExplosionRing(ev.x, ev.y, ev.radius, ev.element);
           this.spawnImpactGlow(
             ev.x,
@@ -2753,6 +2912,9 @@ export class BattleScene {
             ev.big ? 380 : 250,
           );
           this.spawnBurstParticles(ev.x, ev.y, ev.element, ev.big ? 22 : 16);
+          if (ev.big) {
+            this.triggerShockwave(ev.x, ev.y, 0.65);
+          }
           this.addShake(ev.big ? 7.5 : 4.5);
           break;
         }
@@ -2762,6 +2924,13 @@ export class BattleScene {
           break;
         }
         case 'wall_hit': {
+          if (
+            this.activeBossId !== null &&
+            (ev.damage >= 35 ||
+              (Math.abs(ev.x - this.lastBossX) < 64 && this.lastBossY >= WALL_Y - 120))
+          ) {
+            this.bossRig.triggerSlam();
+          }
           if (!ev.blocked) {
             this.wallHitFlashMs = 140;
             this.redVignetteMs = 220;
@@ -2791,6 +2960,7 @@ export class BattleScene {
         }
         case 'emergency_pulse': {
           this.pulseWaveMs = 680;
+          this.triggerShockwave(HERO_X, WALL_Y, 1.2);
           this.addShake(8);
           if (this.currentCoreId) {
             this.triggerCorePulse(1.0, true);
@@ -2798,6 +2968,12 @@ export class BattleScene {
           break;
         }
         case 'boss_spawn': {
+          this.bossRig.reset(ev.bossId);
+          this.bossRig.triggerSlam();
+          this.activeBossKind = ev.bossId;
+          const sx = this.activeBossId !== null ? this.lastBossX : LOGICAL_VIEWPORT.width * 0.5;
+          const sy = this.activeBossId !== null ? this.lastBossY : 160;
+          this.triggerShockwave(sx, sy, 0.95);
           this.redVignetteMs = 340;
           this.addShake(6.5);
           break;
@@ -2811,6 +2987,169 @@ export class BattleScene {
   // ==========================================================================
   // VFX Spawners & Frame Updaters
   // ==========================================================================
+
+  private logicalToScreenNorm(lx: number, ly: number, out: MutableVec2): MutableVec2 {
+    const screenW = Math.max(1, this.app.screen.width);
+    const screenH = Math.max(1, this.app.screen.height);
+    const sx = this.worldOffsetX + lx * this.worldScale;
+    const sy = this.worldOffsetY + ly * this.worldScale;
+    out.x = Math.max(0, Math.min(1, sx / screenW));
+    out.y = Math.max(0, Math.min(1, sy / screenH));
+    return out;
+  }
+
+  private triggerShockwave(lx: number, ly: number, strength: number): void {
+    const sw = this.shaderSuite.shockwave;
+    if (!sw || !this.shockwaveFilters) return;
+    this.logicalToScreenNorm(lx, ly, this.tmpVec);
+    sw.trigger(this.tmpVec.x, this.tmpVec.y, strength);
+    if (this.worldContainer.filters !== this.shockwaveFilters) {
+      this.worldContainer.filters = this.shockwaveFilters;
+    }
+  }
+
+  private updateShaders(dtMs: number): void {
+    this.shaderSuite.update(dtMs);
+    const sw = this.shaderSuite.shockwave;
+    if (sw) {
+      if (sw.isActive) {
+        if (this.worldContainer.filters !== this.shockwaveFilters) {
+          this.worldContainer.filters = this.shockwaveFilters;
+        }
+      } else if (this.worldContainer.filters !== null) {
+        this.worldContainer.filters = null;
+      }
+    }
+  }
+
+  private emitDeathPoolParticle(
+    kind: DeathParticleKind,
+    x: number,
+    y: number,
+    tint: number,
+  ): void {
+    const p = this.acquireParticle();
+    if (!p) return;
+
+    p.sprite.position.set(x, y);
+    p.sprite.tint = tint;
+    p.sprite.visible = true;
+    p.sprite.alpha = 1;
+    p.baseAlpha = 1;
+
+    if (kind === 'ember') {
+      p.sprite.texture = this.tex('fx_particle_ember');
+      p.sprite.blendMode = 'add';
+      p.vx = (this.rand() - 0.5) * 76;
+      p.vy = -62 - this.rand() * 92;
+      p.gravity = -38;
+      p.drag = 0.95;
+      p.vRot = (this.rand() - 0.5) * 6;
+      p.startScale = 0.44 + this.rand() * 0.14;
+      p.endScale = 0.08;
+      p.lifeMs = 340 + this.rand() * 180;
+    } else if (kind === 'shard') {
+      const angle = this.rand() * Math.PI * 2;
+      const speed = 105 + this.rand() * 140;
+      p.sprite.texture = this.tex('fx_particle_shard');
+      p.sprite.blendMode = 'add';
+      p.vx = Math.cos(angle) * speed * 1.1;
+      p.vy = Math.sin(angle) * speed - 38;
+      p.gravity = 240;
+      p.drag = 0.95;
+      p.vRot = (this.rand() - 0.5) * 14;
+      p.startScale = 0.52 + this.rand() * 0.16;
+      p.endScale = 0.1;
+      p.lifeMs = 330 + this.rand() * 180;
+    } else if (kind === 'spark') {
+      const angle = this.rand() * Math.PI * 2;
+      const speed = 125 + this.rand() * 165;
+      p.sprite.texture = this.tex('fx_particle_spark');
+      p.sprite.blendMode = 'add';
+      p.sprite.rotation = angle;
+      p.vx = Math.cos(angle) * speed;
+      p.vy = Math.sin(angle) * speed;
+      p.gravity = 0;
+      p.drag = 0.88;
+      p.vRot = 0;
+      p.startScale = 0.56 + this.rand() * 0.14;
+      p.endScale = 0.1;
+      p.lifeMs = 200 + this.rand() * 120;
+    } else {
+      p.sprite.texture = this.tex('fx_particle_smoke');
+      p.sprite.blendMode = 'normal';
+      p.baseAlpha = 0.58;
+      p.sprite.alpha = 0.58;
+      p.vx = (this.rand() - 0.5) * 52;
+      p.vy = -24 - this.rand() * 38;
+      p.gravity = -18;
+      p.drag = 0.95;
+      p.vRot = (this.rand() - 0.5) * 4;
+      p.startScale = 0.36;
+      p.endScale = 0.88;
+      p.lifeMs = 360 + this.rand() * 180;
+    }
+
+    p.maxLifeMs = p.lifeMs;
+    p.sprite.scale.set(p.startScale);
+  }
+
+  private spawnExplosionFlipbook(
+    x: number,
+    y: number,
+    radius: number,
+    element: ElementType,
+    big: boolean,
+  ): void {
+    const isWarm =
+      element === 'fire' || element === 'physical' || element === 'ordnance';
+    if (isWarm) {
+      const targetScale = Math.max(0.52, (radius * 2.35) / 160);
+      this.normalFlipbookPool.spawn({
+        textures: this.explosionTextures,
+        x,
+        y,
+        scale: targetScale * 0.58,
+        endScale: targetScale * 1.18,
+        rotation: (this.rand() - 0.5) * 0.8,
+        tint: 0xffffff,
+        blendMode: 'normal',
+        durationMs: big ? 420 : 340,
+        pacing: 'burst_ease_out',
+        fadeTailRatio: 0.28,
+      });
+    } else if (element === 'ice') {
+      const targetScale = Math.max(0.5, (radius * 1.8) / 144);
+      this.normalFlipbookPool.spawn({
+        textures: this.iceBurstTextures,
+        x,
+        y,
+        scale: targetScale * 0.48,
+        endScale: targetScale * 1.08,
+        rotation: this.rand() * Math.PI * 2,
+        tint: 0xdbeafe,
+        blendMode: 'normal',
+        durationMs: big ? 340 : 280,
+        pacing: 'burst_ease_out',
+        fadeTailRatio: 0.3,
+      });
+    } else {
+      const targetScale = Math.max(0.52, (radius * 2.25) / 160);
+      this.addFlipbookPool.spawn({
+        textures: this.explosionTextures,
+        x,
+        y,
+        scale: targetScale * 0.55,
+        endScale: targetScale * 1.15,
+        rotation: (this.rand() - 0.5) * 0.9,
+        tint: ELEMENT_TINT[element],
+        blendMode: 'add',
+        durationMs: big ? 390 : 320,
+        pacing: 'burst_ease_out',
+        fadeTailRatio: 0.28,
+      });
+    }
+  }
 
   private addShake(amount: number): void {
     this.shakeIntensity = Math.min(8, Math.max(this.shakeIntensity, amount));
@@ -2879,6 +3218,24 @@ export class BattleScene {
   }
 
   private spawnEmpPillar(tx: number, ty: number): void {
+    // 4-frame sky-falling lightning column rendered via addFlipbookPool (selective HDR bloom!)
+    const pillarScale = Math.max(1.1, Math.min(2.2, (ty + 60) / 290));
+    this.addFlipbookPool.spawn({
+      textures: this.empPillarTextures,
+      x: tx,
+      y: ty,
+      scale: pillarScale * 1.06,
+      endScale: pillarScale * 0.94,
+      anchorX: 0.5,
+      anchorY: 0.91,
+      rotation: (this.rand() - 0.5) * 0.06,
+      tint: 0xffffff,
+      blendMode: 'add',
+      durationMs: 260,
+      pacing: 'burst_ease_out',
+      fadeTailRatio: 0.25,
+    });
+
     let slot = this.empPillarPool[0]!;
     let minLife = Number.POSITIVE_INFINITY;
     for (let i = 0; i < this.empPillarPool.length; i++) {
@@ -2893,26 +3250,11 @@ export class BattleScene {
       }
     }
 
-    const pillarH = Math.max(320, ty + 48);
-    const depthBoost = Math.max(0, Math.min(0.36, (ty / WALL_Y) * 0.36));
     slot.targetX = tx;
     slot.targetY = ty;
-    slot.baseScaleX = 0.94 + depthBoost + this.rand() * 0.16;
-    slot.baseScaleY = pillarH / 310;
     slot.ringTargetScale = 0.95 + this.rand() * 0.2;
-    slot.strobeSeed = this.rand() * 10;
-    slot.lifeMs = 240;
-    slot.maxLifeMs = 240;
-
-    slot.pillar.position.set(tx, ty);
-    slot.pillar.scale.set(slot.baseScaleX * 1.28, slot.baseScaleY * 0.45);
-    slot.pillar.alpha = 1;
-    slot.pillar.visible = true;
-
-    slot.coreFlash.position.set(tx, ty);
-    slot.coreFlash.scale.set(-slot.baseScaleX * 0.85, slot.baseScaleY * 0.45);
-    slot.coreFlash.alpha = 0.9;
-    slot.coreFlash.visible = true;
+    slot.lifeMs = 260;
+    slot.maxLifeMs = 260;
 
     slot.groundSpot.position.set(tx, ty + 2);
     slot.groundSpot.tint = 0x8b5cf6;
@@ -2974,34 +3316,6 @@ export class BattleScene {
     slot.ring.alpha = 0.96;
     slot.ring.visible = true;
 
-    const isWarmVolumetric =
-      element === 'fire' || element === 'ordnance' || element === 'physical';
-    if (isWarmVolumetric) {
-      slot.cloud.texture = this.tex('fx_explosion_glow');
-      slot.cloud.blendMode = 'normal';
-      slot.cloud.tint = 0xffffff;
-    } else if (element === 'ice') {
-      slot.cloud.texture = this.tex('haz_cryo_mist');
-      slot.cloud.blendMode = 'add';
-      slot.cloud.tint = 0xdbf4ff;
-    } else if (element === 'electric') {
-      slot.cloud.texture = this.tex('haz_ball_lightning');
-      slot.cloud.blendMode = 'add';
-      slot.cloud.tint = 0xede9fe;
-    } else {
-      slot.cloud.texture = this.tex('fx_explosion_glow');
-      slot.cloud.blendMode = 'add';
-      slot.cloud.tint = element === 'wind' ? 0x6ee7b7 : 0xf9a8d4;
-    }
-
-    const cloudRefSize = isWarmVolumetric || element === 'wind' || element === 'energy' ? 196 : 160;
-    const cloudBaseScale = Math.max(0.45, (radius * 2.05) / cloudRefSize);
-    slot.cloud.position.set(x, y);
-    slot.cloud.rotation = (this.rand() - 0.5) * 0.7;
-    slot.cloud.scale.set(cloudBaseScale * 0.28);
-    slot.cloud.alpha = 0.6;
-    slot.cloud.visible = true;
-
     const flashBaseScale = Math.max(0.55, (radius * 2.1) / 128);
     slot.flash.position.set(x, y);
     slot.flash.tint = 0xffffff;
@@ -3011,11 +3325,9 @@ export class BattleScene {
 
     slot.startScale = targetScale * 0.25;
     slot.endScale = targetScale * 1.18;
-    slot.cloudBaseScale = cloudBaseScale;
     slot.flashBaseScale = flashBaseScale;
-    slot.cloudVRot = (this.rand() > 0.5 ? 1 : -1) * (0.65 + this.rand() * 0.85);
-    slot.lifeMs = 450; // 90ms elastic burst + 360ms rolling dissipation
-    slot.maxLifeMs = 450;
+    slot.lifeMs = 360;
+    slot.maxLifeMs = 360;
   }
 
   private spawnGroundDecal(
@@ -3089,7 +3401,7 @@ export class BattleScene {
     slot.maxLifeMs = lifeMs;
   }
 
-  private spawnShellCasing(heroRot: number): void {
+  private spawnShellCasing(): void {
     let slot = this.shellPool[0]!;
     let minLife = Number.POSITIVE_INFINITY;
     for (let i = 0; i < this.shellPool.length; i++) {
@@ -3104,10 +3416,9 @@ export class BattleScene {
       }
     }
 
-    const cosH = Math.cos(heroRot);
-    const sinH = Math.sin(heroRot);
-    const ex = HERO_X + (16 * cosH + 12 * sinH) + (this.rand() - 0.5) * 4;
-    const ey = HERO_Y + (16 * sinH - 12 * cosH) + (this.rand() - 0.5) * 4;
+    const ejectPos = this.heroRig.getShellEjectLogicalPos(this.tmpVec);
+    const ex = ejectPos.x + (this.rand() - 0.5) * 4;
+    const ey = ejectPos.y + (this.rand() - 0.5) * 4;
 
     slot.x = ex;
     slot.y = ey;
@@ -3470,34 +3781,15 @@ export class BattleScene {
       if (e.lifeMs <= 0) continue;
       e.lifeMs -= dtMs;
       if (e.lifeMs <= 0) {
-        e.pillar.visible = false;
-        e.coreFlash.visible = false;
         e.groundSpot.visible = false;
         e.ringContainer.visible = false;
         continue;
       }
       const elapsed = e.maxLifeMs - e.lifeMs;
       const p = elapsed / e.maxLifeMs;
+      const strobeHigh = (Math.floor(elapsed / 28) & 1) === 0;
 
-      // Instant sky-slam in first 30ms, then 220ms high-voltage strobe flicker
-      const slamT = Math.min(1, elapsed / 30);
-      const slamEase = 1 - (1 - slamT) * (1 - slamT);
-      const tailFade = elapsed > 210 ? Math.max(0, 1 - (elapsed - 210) / 30) : 1;
-      const strobePhase = Math.floor(elapsed / 26);
-      const strobeHigh = (strobePhase & 1) === 0;
-      const flip = ((strobePhase >> 1) & 1) === 0 ? 1 : -1;
-      const jitterX = 0.88 + this.rand() * 0.34;
-
-      const curScaleY = e.baseScaleY * (0.45 + 0.55 * slamEase);
-      e.pillar.position.set(e.targetX + (this.rand() - 0.5) * 4, e.targetY);
-      e.pillar.scale.set(flip * e.baseScaleX * jitterX * (1.2 - 0.2 * slamEase), curScaleY);
-      e.pillar.alpha = (strobeHigh ? 1.0 : 0.44) * tailFade;
-
-      e.coreFlash.position.set(e.targetX + (this.rand() - 0.5) * 5, e.targetY);
-      e.coreFlash.scale.set(-flip * e.baseScaleX * (0.72 + 0.25 * this.rand()), curScaleY);
-      e.coreFlash.alpha = (strobeHigh ? 0.92 : 0.32) * tailFade;
-
-      // Ground purple-blue ionized bright spot
+      // Ground purple-blue ionized bright spot synced to 260ms 4-frame EMP pillar
       const spotScale = (1.1 + 0.45 * p) * (strobeHigh ? 1.08 : 0.92);
       e.groundSpot.position.set(e.targetX, e.targetY + 2);
       e.groundSpot.tint = strobeHigh ? 0x60a5fa : 0x8b5cf6;
@@ -3531,52 +3823,37 @@ export class BattleScene {
     }
   }
 
-  private updateRings(dtMs: number, dtSec: number): void {
+  private updateRings(dtMs: number): void {
     for (let i = 0; i < this.ringPool.length; i++) {
       const r = this.ringPool[i]!;
       if (r.lifeMs <= 0) continue;
       r.lifeMs -= dtMs;
       if (r.lifeMs <= 0) {
         r.ring.visible = false;
-        r.cloud.visible = false;
         r.flash.visible = false;
         continue;
       }
       const elapsed = r.maxLifeMs - r.lifeMs;
 
-      // Shockwave ring expands swiftly in first 340ms
-      const ringP = Math.min(1, elapsed / 340);
+      // Shockwave ring expands swiftly over 360ms
+      const ringP = Math.min(1, elapsed / 360);
       const ringEase = 1 - (1 - ringP) * (1 - ringP);
       r.ring.scale.set(r.startScale + (r.endScale - r.startScale) * ringEase);
       r.ring.alpha = Math.max(0, 1 - ringP);
 
-      // Hand-painted volumetric explosion cloud: 90ms elastic burst (0.28 -> 1.32) + instant white flash + 360ms rolling fade
+      // Instant white-hot core flash (first 165ms) layered atop 8-frame flipbook explosion
       if (elapsed <= 90) {
         const u = elapsed / 90;
-        const c1 = 1.45;
-        const c3 = c1 + 1;
-        const backOut = 1 + c3 * Math.pow(u - 1, 3) + c1 * Math.pow(u - 1, 2);
-        const mult = 0.28 + (1.32 - 0.28) * backOut;
-        r.cloud.scale.set(r.cloudBaseScale * mult);
-        r.cloud.alpha = Math.min(1, 0.55 + u * 0.65);
-
         r.flash.visible = true;
         r.flash.scale.set(r.flashBaseScale * (0.45 + 0.85 * Math.sin(u * Math.PI * 0.65)));
         r.flash.alpha = 0.96 * (1 - u * 0.22);
+      } else if (elapsed <= 175) {
+        const v = (elapsed - 90) / 85;
+        r.flash.visible = true;
+        r.flash.scale.set(r.flashBaseScale * (1.28 + v * 0.35));
+        r.flash.alpha = Math.max(0, (1 - v) * 0.72);
       } else {
-        const v = Math.min(1, (elapsed - 90) / 360);
-        const mult = 1.32 + 0.22 * v;
-        r.cloud.scale.set(r.cloudBaseScale * mult);
-        r.cloud.rotation += r.cloudVRot * dtSec;
-        r.cloud.alpha = Math.max(0, (1 - v) * (1 - v * 0.35));
-
-        if (v < 0.24) {
-          r.flash.visible = true;
-          r.flash.scale.set(r.flashBaseScale * (1.28 + v * 0.8));
-          r.flash.alpha = Math.max(0, (1 - v / 0.24) * 0.72);
-        } else {
-          r.flash.visible = false;
-        }
+        r.flash.visible = false;
       }
     }
   }
