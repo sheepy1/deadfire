@@ -3,13 +3,17 @@ import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   AudioManager,
+  BEAM_HEAT_RATE_TABLE,
+  CAR_ENGINE_PITCH_RATE,
+  EMP_TELEGRAPH_PITCH_RATE,
   L1_SFX_IDS,
   MAX_SAME_SFX_PER_FRAME,
   PITCH_JITTER_MAX,
   PITCH_JITTER_MIN,
+  computeBeamFocusHeatRate,
   getAudioManager,
   selectThrottledSounds,
-} from '../src/audio';
+} from '../src/audio/AudioManager';
 import type { BattleEvent } from '../src/engine/types';
 
 const ROOT_DIR = resolve(__dirname, '..');
@@ -281,5 +285,128 @@ describe('AudioManager headless/test fallback safety', () => {
     }).not.toThrow();
 
     expect(getAudioManager()).toBeInstanceOf(AudioManager);
+  });
+});
+
+describe('v0.3.1 audio pitch/volume envelopes & focusHeat modulation (04 §1.1)', () => {
+  it('pitches armored car rollout and brake-slam down to ~0.62x wall_hit with prolonged decay envelope', () => {
+    const rolloutEvents: BattleEvent[] = [
+      {
+        type: 'skill_cast',
+        skillId: 'armored_car',
+        x: 270,
+        y: 770,
+        targetX: 270,
+        targetY: 500,
+      },
+      {
+        type: 'explosion',
+        x: 270,
+        y: 180,
+        radius: 50,
+        element: 'physical',
+      },
+    ];
+
+    const cmds = selectThrottledSounds(rolloutEvents, () => 0.5);
+    expect(cmds).toHaveLength(2);
+    expect(cmds[0]).toMatchObject({
+      sfx: 'wall_hit',
+      rate: CAR_ENGINE_PITCH_RATE,
+    });
+    expect(cmds[0]!.fadeOutMs).toBeGreaterThanOrEqual(300);
+    expect(cmds[1]).toMatchObject({
+      sfx: 'wall_hit',
+      rate: CAR_ENGINE_PITCH_RATE,
+    });
+    expect(cmds[1]!.fadeOutMs).toBeGreaterThanOrEqual(300);
+  });
+
+  it('smoothly ramps beam_hum playback rate from 0.94x to 1.18x across focusHeat 0..3', () => {
+    expect(BEAM_HEAT_RATE_TABLE).toEqual([0.94, 1.02, 1.1, 1.18]);
+    expect(computeBeamFocusHeatRate(0)).toBe(0.94);
+    expect(computeBeamFocusHeatRate(1)).toBe(1.02);
+    expect(computeBeamFocusHeatRate(2)).toBe(1.1);
+    expect(computeBeamFocusHeatRate(3)).toBe(1.18);
+
+    const beamEvent: BattleEvent[] = [
+      {
+        type: 'skill_cast',
+        skillId: 'beam_ray',
+        x: 270,
+        y: 818,
+        targetX: 270,
+        targetY: 320,
+      },
+    ];
+
+    const r0 = selectThrottledSounds(beamEvent, () => 0.5, { beamFocusHeat: 0 })[0]!;
+    const r1 = selectThrottledSounds(beamEvent, () => 0.5, { beamFocusHeat: 1 })[0]!;
+    const r2 = selectThrottledSounds(beamEvent, () => 0.5, { beamFocusHeat: 2 })[0]!;
+    const r3 = selectThrottledSounds(beamEvent, () => 0.5, { beamFocusHeat: 3 })[0]!;
+
+    expect(r0).toMatchObject({ sfx: 'beam_hum', rate: 0.94 });
+    expect(r1).toMatchObject({ sfx: 'beam_hum', rate: 1.02 });
+    expect(r2).toMatchObject({ sfx: 'beam_hum', rate: 1.1 });
+    expect(r3).toMatchObject({ sfx: 'beam_hum', rate: 1.18 });
+
+    const mgr = new AudioManager();
+    expect(mgr.getBeamFocusHeat()).toBe(0);
+    mgr.updateBeamFocusHeat(3);
+    expect(mgr.getBeamFocusHeat()).toBe(3);
+    mgr.updateBeamFocusHeat(0);
+    expect(mgr.getBeamFocusHeat()).toBe(0);
+  });
+
+  it('uses a softer, shorter high-pitched emp_zap for EMP telegraph distinct from full strike', () => {
+    const events: BattleEvent[] = [
+      {
+        type: 'skill_cast',
+        skillId: 'emp_strike',
+        x: 240,
+        y: 260,
+        targetX: 240,
+        targetY: 260,
+      },
+      {
+        type: 'explosion',
+        x: 240,
+        y: 260,
+        radius: 55,
+        element: 'electric',
+      },
+    ];
+
+    const cmds = selectThrottledSounds(events, () => 0.5);
+    expect(cmds).toHaveLength(2);
+    const [telegraph, strike] = cmds;
+    expect(telegraph!.sfx).toBe('emp_zap');
+    expect(telegraph!.rate).toBe(EMP_TELEGRAPH_PITCH_RATE);
+    expect(telegraph!.volume).toBeLessThan(strike!.volume);
+    expect(telegraph!.fadeOutMs).toBeLessThanOrEqual(160);
+    expect(strike!.sfx).toBe('emp_zap');
+    expect(strike!.rate).toBe(1.0);
+  });
+
+  it('preserves max 3 same-kind SFX per frame across mixed envelope and normal events', () => {
+    const events: BattleEvent[] = [
+      { type: 'skill_cast', skillId: 'armored_car', x: 200, y: 770 },
+      { type: 'explosion', x: 200, y: 180, radius: 60, element: 'physical' },
+      { type: 'wall_hit', damage: 40, blocked: false, reflected: false, x: 200, wallHpRatio: 0.8 },
+      { type: 'wall_hit', damage: 40, blocked: false, reflected: false, x: 210, wallHpRatio: 0.78 },
+      { type: 'skill_cast', skillId: 'emp_strike', x: 250, y: 240 },
+      { type: 'chain_arc', x1: 250, y1: 240, x2: 300, y2: 260, element: 'electric' },
+      { type: 'explosion', x: 250, y: 240, radius: 55, element: 'electric' },
+      { type: 'chain_arc', x1: 300, y1: 260, x2: 350, y2: 280, element: 'electric' },
+    ];
+
+    const cmds = selectThrottledSounds(events, () => 0.5);
+    const counts = new Map<string, number>();
+    for (const c of cmds) {
+      counts.set(c.sfx, (counts.get(c.sfx) ?? 0) + 1);
+    }
+
+    expect(counts.get('wall_hit')).toBe(MAX_SAME_SFX_PER_FRAME);
+    expect(counts.get('emp_zap')).toBe(MAX_SAME_SFX_PER_FRAME);
   });
 });

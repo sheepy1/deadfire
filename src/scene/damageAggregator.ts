@@ -3,6 +3,18 @@ import type { BattleEvent } from '../engine/types';
 
 export type EnemyHitEvent = Extract<BattleEvent, { type: 'enemy_hit' }>;
 
+/**
+ * Floating damage text anti-occlusion top bounds (04 §1.2):
+ * Keeps damage callouts strictly below the HUD bar (108px) or compact Boss bar (148px).
+ */
+export const DAMAGE_TEXT_SAFE_MIN_Y = 108;
+export const DAMAGE_TEXT_BOSS_SAFE_MIN_Y = 148;
+
+export function clampDamageTextSpawnY(rawY: number, bossActive: boolean): number {
+  const minY = bossActive ? DAMAGE_TEXT_BOSS_SAFE_MIN_Y : DAMAGE_TEXT_SAFE_MIN_Y;
+  return rawY < minY ? minY : rawY;
+}
+
 export type DamagePopupKind =
   | 'normal'
   | 'crit'

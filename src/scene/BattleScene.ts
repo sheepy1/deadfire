@@ -17,7 +17,9 @@ import type {
   EnemySnapshot,
   HazardSnapshot,
   ProjectileSnapshot,
+  VehiclePhase,
 } from '../engine/types';
+import { getAudioManager } from '../audio/AudioManager';
 import {
   ARC_FRAMES,
   ATLAS_JSON_URL,
@@ -34,7 +36,10 @@ import {
 } from './atlasManifest';
 import {
   DAMAGE_STYLE_MAP,
+  DAMAGE_TEXT_BOSS_SAFE_MIN_Y,
+  DAMAGE_TEXT_SAFE_MIN_Y,
   DamageTextAggregator,
+  clampDamageTextSpawnY,
   type DamagePopup,
 } from './damageAggregator';
 import {
@@ -88,6 +93,179 @@ const SHELL_POOL_SIZE = 24;
 const ARC_POOL_SIZE = 48;
 const RING_POOL_SIZE = 36;
 const EMP_PILLAR_POOL_SIZE = 12;
+
+/** v0.3.1 battlefield range guide, top fog fade & VFX budget constants (01 §5, 04 §1 & §1.2) */
+export const TOP_FOG_STRIP_COUNT = 10;
+export const TOP_FOG_STRIP_HEIGHT = 11; // 10 × 11 = 110px covering y ∈ [0, 110]
+export const TOP_FOG_ALPHA_START = 0.65;
+export const TOP_FOG_ALPHA_END = 0.03;
+
+/** Hard cap <= 24 concurrent warning/range-guide sprites (6 gun + 5 car + 12 warning rings = 23 <= 24) */
+export const MAX_GUIDE_AND_WARNING_SPRITES = 24;
+export const GUN_GUIDE_SPRITE_COUNT = 6;
+export const CAR_GUIDE_SPRITE_COUNT = 5;
+export const WARNING_RING_POOL_SIZE = 12;
+
+export const CYCLONE_MAX_LEAN_RAD = (10 * Math.PI) / 180;
+export const DRONE_SHADOW_OFFSET_Y = 42;
+export const CAR_BRAKE_SLAM_SCALE_Y = 0.92;
+export const CAR_PLOW_VIBRATION_PX = 1.2;
+export const BEAM_ACQUIRE_VISUAL_SEC = 0.08;
+export const BEAM_END_BURST_VISUAL_SEC = 0.1;
+
+export interface ParabolicShellVisual {
+  readonly yOffset: number;
+  readonly scaleMult: number;
+  readonly shadowScale: number;
+  readonly shadowAlpha: number;
+}
+
+export interface WarningRingVisual {
+  readonly scale: number;
+  readonly alpha: number;
+}
+
+export interface BeamFocusVisual {
+  readonly widthMult: number;
+  readonly coreRatio: number;
+  readonly outerTint: number;
+  readonly coreAlpha: number;
+}
+
+export interface CarPlowVfxParams {
+  readonly sparkCount: number;
+  readonly dustScaleMult: number;
+  readonly vibrationPx: number;
+}
+
+export interface DroneOrientation {
+  readonly rotation: number;
+  readonly bankScaleX: number;
+}
+
+/**
+ * Quadratic ease-out alpha ramp for the 10 horizontal top fog strips (y ∈ [0, 110]):
+ * 0.65 at top edge decaying smoothly to 0.03 at y = 110 (single batched pixel_white DrawCall).
+ */
+export function computeTopFogStripAlphas(): number[] {
+  const alphas: number[] = [];
+  const denom = Math.max(1, TOP_FOG_STRIP_COUNT - 1);
+  for (let i = 0; i < TOP_FOG_STRIP_COUNT; i++) {
+    const t = i / denom;
+    const ease = (1 - t) * (1 - t);
+    const alpha = TOP_FOG_ALPHA_END + (TOP_FOG_ALPHA_START - TOP_FOG_ALPHA_END) * ease;
+    alphas.push(Number(alpha.toFixed(4)));
+  }
+  return alphas;
+}
+
+/**
+ * Parabolic thermobaric / bomber shell loft offset, 0.95 -> 1.37 -> 0.95 scale bell curve,
+ * and separated ground shadow contraction.
+ */
+export function computeParabolicShellVisual(
+  arcHeight: number,
+  flightProgress: number,
+): ParabolicShellVisual {
+  const h = Number.isFinite(arcHeight) ? Math.max(0, arcHeight) : 0;
+  const u = Number.isFinite(flightProgress) ? Math.max(0, Math.min(1, flightProgress)) : 0;
+  const bell = 4 * u * (1 - u); // 0 -> 1 -> 0
+  const scaleMult = Number((0.95 + 0.42 * bell).toFixed(4)); // 0.95 -> 1.37 -> 0.95
+  const hNorm = Math.min(1, h / 95);
+  return {
+    yOffset: -h,
+    scaleMult,
+    shadowScale: Number((1 - 0.35 * hNorm).toFixed(4)),
+    shadowAlpha: Number((0.52 - 0.22 * hNorm).toFixed(4)),
+  };
+}
+
+/**
+ * Contracting ground telegraph ring driven by projectile flightProgress (0..1).
+ */
+export function computeWarningRingVisual(
+  flightProgress: number,
+  targetRadiusPx: number,
+): WarningRingVisual {
+  const u = Number.isFinite(flightProgress) ? Math.max(0, Math.min(1, flightProgress)) : 0;
+  const baseScale = Math.max(0.32, (targetRadiusPx * 2) / 192);
+  const scale = Number((baseScale * (1.18 - 0.86 * u)).toFixed(4));
+  const alpha = Number((0.32 + 0.54 * u).toFixed(4));
+  return { scale, alpha };
+}
+
+/**
+ * Beam ray focusHeat (0..3) visual ramp: narrows beam slightly and intensifies white-hot core.
+ */
+export function computeBeamFocusVisual(
+  baseWidth: number,
+  focusHeat: 0 | 1 | 2 | 3,
+): BeamFocusVisual {
+  const heat = Math.max(0, Math.min(3, Math.floor(focusHeat))) as 0 | 1 | 2 | 3;
+  const widthMult = Number((1 - heat * 0.08).toFixed(4)); // 1.0 -> 0.92 -> 0.84 -> 0.76
+  const coreRatio = Number((0.5 + heat * 0.14).toFixed(4)); // 0.50 -> 0.64 -> 0.78 -> 0.92
+  const outerTint =
+    heat === 3 ? 0xffffff : heat === 2 ? 0xfef08a : heat === 1 ? 0xf9a8d4 : 0xf472b6;
+  const coreAlpha = Number(Math.min(1, 0.88 + heat * 0.04).toFixed(4));
+  // Reference baseWidth cleanly so callers can pass it directly without unused warnings
+  void baseWidth;
+  return { widthMult, coreRatio, outerTint, coreAlpha };
+}
+
+/**
+ * Velocity-driven lean tilt for roaming cyclones, hard-clamped to ±10°.
+ */
+export function computeCycloneLeanRad(vx: number | undefined, refSpeedPxS = 90): number {
+  if (vx === undefined || !Number.isFinite(vx) || vx === 0) return 0;
+  const norm = Math.max(-1, Math.min(1, vx / Math.max(1, refSpeedPxS)));
+  return Number((norm * CYCLONE_MAX_LEAN_RAD).toFixed(4));
+}
+
+/**
+ * Armored car plowing VFX intensity scaled by current pushedCount weight.
+ */
+export function computeCarPlowVfxParams(pushedCount: number): CarPlowVfxParams {
+  const pushed = Number.isFinite(pushedCount) ? Math.max(0, pushedCount) : 0;
+  if (pushed <= 0) {
+    return { sparkCount: 0, dustScaleMult: 1, vibrationPx: 0.35 };
+  }
+  const sparkCount = Math.min(5, 1 + Math.floor(pushed * 0.6));
+  const dustScaleMult = Number((1 + Math.min(0.85, pushed * 0.1)).toFixed(4));
+  return {
+    sparkCount,
+    dustScaleMult,
+    vibrationPx: CAR_PLOW_VIBRATION_PX,
+  };
+}
+
+/**
+ * Drone fuselage orientation aligned to movement tangent (vx, vy) with lateral banking feel.
+ */
+export function computeDroneOrientation(
+  vx: number | undefined,
+  vy: number | undefined,
+  fallbackAngle: number | undefined,
+): DroneOrientation {
+  const hasVel =
+    vx !== undefined &&
+    vy !== undefined &&
+    Number.isFinite(vx) &&
+    Number.isFinite(vy) &&
+    Math.hypot(vx, vy) > 4;
+  const moveAngle = hasVel
+    ? Math.atan2(vy!, vx!)
+    : fallbackAngle !== undefined && Number.isFinite(fallbackAngle)
+      ? fallbackAngle
+      : -Math.PI / 2;
+  const lateralNorm = hasVel ? Math.min(1, Math.abs(vx!) / 320) : 0;
+  let rotation = moveAngle + Math.PI / 2;
+  while (rotation > Math.PI) rotation -= Math.PI * 2;
+  while (rotation <= -Math.PI) rotation += Math.PI * 2;
+  return {
+    rotation,
+    bankScaleX: Number((1 - lateralNorm * 0.14).toFixed(4)),
+  };
+}
 
 export interface BattleSceneOptions {
   container: HTMLElement;
@@ -212,6 +390,7 @@ interface ActiveArc {
   maxLifeMs: number;
   swapElapsedMs: number;
   frameIdx: number;
+  isLaser: boolean;
 }
 
 interface ActiveRing {
@@ -340,6 +519,24 @@ interface ActiveBeamPair {
   capEnd: Sprite;
 }
 
+interface FrostBeaconVisual {
+  crystal: Sprite;
+  mist: Sprite;
+  pulseRing: Sprite;
+}
+
+interface EmpTelegraphVisual {
+  verticalArc: Sprite;
+  glow: Sprite;
+}
+
+interface ElectricGridVisual {
+  arcA: Sprite;
+  arcB: Sprite;
+  node1: Sprite;
+  node2: Sprite;
+}
+
 function matchesCoreSkill(coreId: CoreId, skillId: ActiveSkillId, synergy?: string): boolean {
   if (coreId === 'core_thermo') {
     return (
@@ -381,6 +578,7 @@ export class BattleScene {
   private readonly worldContainer = new Container();
 
   // Logical battlefield scene layers
+  private readonly rangeGuideLayer = new Container();
   private readonly groundFxLayer = new Container();
   private readonly decalLayer = new Container();
   private readonly groundHazardLayer = new Container();
@@ -393,8 +591,22 @@ export class BattleScene {
   private readonly shellLayer = new Container();
   private readonly projectileLayer = new Container();
   private readonly additiveFxLayer = new Container();
+  private readonly topFogLayer = new Container();
   private readonly damageTextLayer = new Container();
   private readonly overlayLayer = new Container();
+
+  // v0.3.1 battlefield depth fog (10 batched pixel_white strips) & range guide sprites (<= 24 total incl. warning rings)
+  private readonly topFogStrips: Sprite[] = [];
+  private readonly gunGuideLeftShoulder: Sprite;
+  private readonly gunGuideRightShoulder: Sprite;
+  private readonly gunGuideDashes: Sprite[] = [];
+  private readonly carLeftPostBg: Sprite;
+  private readonly carLeftPostStripe: Sprite;
+  private readonly carRightPostBg: Sprite;
+  private readonly carRightPostStripe: Sprite;
+  private readonly carSweepBand: Sprite;
+  private readonly warningRingPool: Sprite[] = [];
+  private warningRingUsed = 0;
 
   // Persistent scene objects
   private readonly bgSprite: Sprite;
@@ -460,8 +672,12 @@ export class BattleScene {
   private readonly activeEnemies = new Map<number, EnemyVisual>();
   private readonly freeEnemies: EnemyVisual[] = [];
   private readonly projectilePool: Sprite[] = [];
+  private readonly projectileShadowPool: Sprite[] = [];
   private readonly groundHazardPool: Sprite[] = [];
   private readonly tornadoPool: TornadoVisual[] = [];
+  private readonly frostBeaconPool: FrostBeaconVisual[] = [];
+  private readonly empTelegraphPool: EmpTelegraphVisual[] = [];
+  private readonly electricGridPool: ElectricGridVisual[] = [];
   private readonly decalPool: ActiveDecal[] = [];
   private readonly groundLightPool: ActiveGroundLight[] = [];
   private readonly shellPool: ActiveShell[] = [];
@@ -482,6 +698,7 @@ export class BattleScene {
   private readonly aggregator = new DamageTextAggregator(150);
   private clockMs = 0;
   private renderSeq = 0;
+  private isBossActive = false;
   private currentChapterId: 1 | 2 | 3 | 4;
   private currentGunSkin: GunSkinId = 'standard_rifle';
   private currentCoreId: CoreId | null = null;
@@ -491,6 +708,22 @@ export class BattleScene {
   private lastBossY = 180;
   private lastBossShieldHp = 0;
   private lastBossHitRigMs = -1000;
+  private displayedGunTriggerY = 260;
+  private lastGunTriggerTargetY = 260;
+  private gunGuidePulseMs = 0;
+  private gunRangeEnemyFlashMs = 0;
+  private hadEnemyInGunRange = false;
+  private carSweepMs = 0;
+  private hasActiveEmpTelegraph = false;
+  private readonly prevDryIcePositions = new Map<number, { x: number; y: number }>();
+  private readonly seenDryIceIds = new Set<number>();
+  private readonly prevEmpTelegraphs = new Map<number, { x: number; y: number }>();
+  private readonly seenEmpTelegraphIds = new Set<number>();
+  private readonly beamEndBurstTriggered = new Set<number>();
+  private readonly seenBeamIds = new Set<number>();
+  private readonly vehiclePhaseMap = new Map<number, VehiclePhase>();
+  private readonly vehicleRetreatMsMap = new Map<number, number>();
+  private readonly seenVehicleIds = new Set<number>();
   private heroFireLightMs = 0;
   private muzzleFlashMs = 0;
   private muzzleFrame = 0;
@@ -579,6 +812,7 @@ export class BattleScene {
     );
     this.additiveFxLayer.addChild(this.addFlipbookPool.container);
     this.worldContainer.addChild(
+      this.rangeGuideLayer,
       this.groundFxLayer,
       this.shadowLayer,
       this.entityLayer,
@@ -589,10 +823,128 @@ export class BattleScene {
       this.projectileLayer,
       this.normalFlipbookPool.container,
       this.additiveFxLayer,
+      this.topFogLayer,
       this.damageTextLayer,
       this.overlayLayer,
     );
     this.app.stage.addChild(this.backdropLayer, this.worldContainer);
+
+    // 0. Top Fog Fade Mask (10 horizontal 540x11 pixel_white strips, quadratic ease-out 0.65 -> 0.03, 1 DrawCall)
+    const whiteTex = this.tex('pixel_white');
+    const fogAlphas = computeTopFogStripAlphas();
+    for (let i = 0; i < TOP_FOG_STRIP_COUNT; i++) {
+      const strip = new Sprite(whiteTex);
+      strip.position.set(0, i * TOP_FOG_STRIP_HEIGHT);
+      strip.width = LOGICAL_VIEWPORT.width;
+      strip.height = TOP_FOG_STRIP_HEIGHT;
+      strip.tint = 0x0b0f19;
+      strip.alpha = fogAlphas[i] ?? TOP_FOG_ALPHA_END;
+      this.topFogLayer.addChild(strip);
+      this.topFogStrips.push(strip);
+    }
+
+    // 0b. Range Guide Layer (6 gun guide sprites + 5 armored car sprites + 12 warning ring pool = 23 <= 24)
+    this.gunGuideLeftShoulder = new Sprite(whiteTex);
+    this.gunGuideLeftShoulder.anchor.set(0, 0.5);
+    this.gunGuideLeftShoulder.position.set(16, this.displayedGunTriggerY);
+    this.gunGuideLeftShoulder.width = 36;
+    this.gunGuideLeftShoulder.height = 3;
+    this.gunGuideLeftShoulder.tint = 0xf59e0b;
+    this.gunGuideLeftShoulder.alpha = 0.18;
+
+    this.gunGuideRightShoulder = new Sprite(whiteTex);
+    this.gunGuideRightShoulder.anchor.set(1, 0.5);
+    this.gunGuideRightShoulder.position.set(LOGICAL_VIEWPORT.width - 16, this.displayedGunTriggerY);
+    this.gunGuideRightShoulder.width = 36;
+    this.gunGuideRightShoulder.height = 3;
+    this.gunGuideRightShoulder.tint = 0xf59e0b;
+    this.gunGuideRightShoulder.alpha = 0.18;
+
+    this.rangeGuideLayer.addChild(this.gunGuideLeftShoulder, this.gunGuideRightShoulder);
+
+    const dashCount = GUN_GUIDE_SPRITE_COUNT - 2; // 4 center dashes
+    const dashSpanStart = 96;
+    const dashSpanEnd = LOGICAL_VIEWPORT.width - 96;
+    const dashStep = (dashSpanEnd - dashSpanStart) / dashCount;
+    for (let i = 0; i < dashCount; i++) {
+      const dash = new Sprite(whiteTex);
+      dash.anchor.set(0.5);
+      dash.position.set(dashSpanStart + dashStep * (i + 0.5), this.displayedGunTriggerY);
+      dash.width = 38;
+      dash.height = 2;
+      dash.tint = 0xf59e0b;
+      dash.alpha = 0.14;
+      this.rangeGuideLayer.addChild(dash);
+      this.gunGuideDashes.push(dash);
+    }
+
+    // Armored car yellow-black shoulder warning posts + 0.35s rollout sweep band (5 sprites)
+    this.carLeftPostBg = new Sprite(whiteTex);
+    this.carLeftPostBg.anchor.set(0.5);
+    this.carLeftPostBg.position.set(22, 460);
+    this.carLeftPostBg.width = 10;
+    this.carLeftPostBg.height = 24;
+    this.carLeftPostBg.tint = 0x111827;
+    this.carLeftPostBg.alpha = 0.28;
+    this.carLeftPostBg.visible = false;
+
+    this.carLeftPostStripe = new Sprite(whiteTex);
+    this.carLeftPostStripe.anchor.set(0.5);
+    this.carLeftPostStripe.position.set(22, 460);
+    this.carLeftPostStripe.width = 10;
+    this.carLeftPostStripe.height = 10;
+    this.carLeftPostStripe.rotation = -0.35;
+    this.carLeftPostStripe.tint = 0xfacc15;
+    this.carLeftPostStripe.alpha = 0.22;
+    this.carLeftPostStripe.visible = false;
+
+    this.carRightPostBg = new Sprite(whiteTex);
+    this.carRightPostBg.anchor.set(0.5);
+    this.carRightPostBg.position.set(LOGICAL_VIEWPORT.width - 22, 460);
+    this.carRightPostBg.width = 10;
+    this.carRightPostBg.height = 24;
+    this.carRightPostBg.tint = 0x111827;
+    this.carRightPostBg.alpha = 0.28;
+    this.carRightPostBg.visible = false;
+
+    this.carRightPostStripe = new Sprite(whiteTex);
+    this.carRightPostStripe.anchor.set(0.5);
+    this.carRightPostStripe.position.set(LOGICAL_VIEWPORT.width - 22, 460);
+    this.carRightPostStripe.width = 10;
+    this.carRightPostStripe.height = 10;
+    this.carRightPostStripe.rotation = 0.35;
+    this.carRightPostStripe.tint = 0xfacc15;
+    this.carRightPostStripe.alpha = 0.22;
+    this.carRightPostStripe.visible = false;
+
+    this.carSweepBand = new Sprite(whiteTex);
+    this.carSweepBand.anchor.set(0.5);
+    this.carSweepBand.position.set(LOGICAL_VIEWPORT.width * 0.5, 460);
+    this.carSweepBand.width = LOGICAL_VIEWPORT.width;
+    this.carSweepBand.height = 14;
+    this.carSweepBand.blendMode = 'add';
+    this.carSweepBand.tint = 0xfbbf24;
+    this.carSweepBand.alpha = 0;
+    this.carSweepBand.visible = false;
+
+    this.rangeGuideLayer.addChild(
+      this.carLeftPostBg,
+      this.carLeftPostStripe,
+      this.carRightPostBg,
+      this.carRightPostStripe,
+      this.carSweepBand,
+    );
+
+    // Pre-allocated ground warning ring pool (hard cap = WARNING_RING_POOL_SIZE = 12)
+    const warnRingTex = this.tex('fx_ring_shockwave');
+    for (let i = 0; i < WARNING_RING_POOL_SIZE; i++) {
+      const wr = new Sprite(warnRingTex);
+      wr.anchor.set(0.5);
+      wr.blendMode = 'add';
+      wr.visible = false;
+      this.rangeGuideLayer.addChild(wr);
+      this.warningRingPool.push(wr);
+    }
 
     // 1. Background (full-bleed Cover inside independent backdropLayer)
     this.bgSprite = new Sprite(bgTexture);
@@ -927,13 +1279,17 @@ export class BattleScene {
     const dtSec = dtMs / 1000;
     this.clockMs += dtMs;
     this.renderSeq += 1;
+    this.isBossActive = snapshot.bossActive !== null;
+    this.warningRingUsed = 0;
 
-    // 1. Sync wall, Vanguard hero rig, core companion pet rig, entities, projectiles, hazards
+    // 1. Sync range guides, wall, Vanguard hero rig, core companion pet rig, entities, projectiles, hazards
+    this.syncRangeGuides(snapshot, dtMs);
     this.syncWall(snapshot, dtMs);
     this.syncHeroAndCorePet(snapshot, dtMs);
     this.syncEnemies(snapshot.enemies, dtMs);
     this.syncProjectiles(snapshot.projectiles, dtMs);
     this.syncHazards(snapshot.hazards, dtMs, dtSec);
+    this.hideUnusedWarningRings();
     this.syncFocusReticle(snapshot, dtSec);
 
     // 2. Consume frame-batched BattleEvents BEFORE recycling dead EnemyVisuals (pixel-accurate death handoff)
@@ -971,6 +1327,16 @@ export class BattleScene {
     if (this.destroyed) return;
     this.destroyed = true;
     this.aggregator.clear();
+    this.prevDryIcePositions.clear();
+    this.seenDryIceIds.clear();
+    this.prevEmpTelegraphs.clear();
+    this.seenEmpTelegraphIds.clear();
+    this.beamEndBurstTriggered.clear();
+    this.seenBeamIds.clear();
+    this.vehiclePhaseMap.clear();
+    this.vehicleRetreatMsMap.clear();
+    this.seenVehicleIds.clear();
+    getAudioManager().updateBeamFocusHeat(0);
     this.app.canvas.removeEventListener('pointerdown', this.boundPointerDown);
     window.removeEventListener('resize', this.boundResize);
     this.resizeObserver?.disconnect();
@@ -1056,6 +1422,7 @@ export class BattleScene {
         maxLifeMs: 160,
         swapElapsedMs: 0,
         frameIdx: i % 3,
+        isLaser: false,
       });
     }
 
@@ -1435,6 +1802,121 @@ export class BattleScene {
   // ==========================================================================
   // Sync Scene Entities from BattleSnapshot
   // ==========================================================================
+
+  // ==========================================================================
+  // v0.3.1 Battlefield Range Guides & Capped Ground Warning Ring Pool (<= 24)
+  // ==========================================================================
+
+  private allocateWarningRing(
+    x: number,
+    y: number,
+    scale: number,
+    tint: number,
+    alpha: number,
+  ): void {
+    if (this.warningRingUsed >= WARNING_RING_POOL_SIZE) return;
+    const sp = this.warningRingPool[this.warningRingUsed++]!;
+    sp.visible = true;
+    sp.position.set(x, y);
+    sp.tint = tint;
+    sp.scale.set(scale, scale * 0.62); // Subtle road perspective ellipse
+    sp.alpha = alpha;
+  }
+
+  private hideUnusedWarningRings(): void {
+    for (let i = this.warningRingUsed; i < this.warningRingPool.length; i++) {
+      this.warningRingPool[i]!.visible = false;
+    }
+  }
+
+  private syncRangeGuides(snapshot: BattleSnapshot, dtMs: number): void {
+    // 1. Main weapon firing threshold line (smoothly tracks effectiveGunTriggerY)
+    const targetGunY = snapshot.effectiveGunTriggerY;
+    if (this.renderSeq === 1) {
+      this.displayedGunTriggerY = targetGunY;
+      this.lastGunTriggerTargetY = targetGunY;
+    } else if (Math.abs(targetGunY - this.lastGunTriggerTargetY) > 0.5) {
+      this.lastGunTriggerTargetY = targetGunY;
+      this.gunGuidePulseMs = 1200;
+    }
+    const lerpAlpha = dtMs > 0 ? Math.min(1, dtMs / 180) : 1;
+    this.displayedGunTriggerY += (targetGunY - this.displayedGunTriggerY) * lerpAlpha;
+
+    // Detect first enemy crossing effectiveGunTriggerY for subtle flash feedback
+    let anyInGunRange = false;
+    for (let i = 0; i < snapshot.enemies.length; i++) {
+      if (snapshot.enemies[i]!.y >= targetGunY) {
+        anyInGunRange = true;
+        break;
+      }
+    }
+    if (anyInGunRange && !this.hadEnemyInGunRange) {
+      this.gunRangeEnemyFlashMs = 350;
+    }
+    this.hadEnemyInGunRange = anyInGunRange;
+
+    if (this.gunGuidePulseMs > 0) {
+      this.gunGuidePulseMs = Math.max(0, this.gunGuidePulseMs - dtMs);
+    }
+    if (this.gunRangeEnemyFlashMs > 0) {
+      this.gunRangeEnemyFlashMs = Math.max(0, this.gunRangeEnemyFlashMs - dtMs);
+    }
+
+    let shoulderAlpha = 0.18;
+    let dashAlpha = 0.14;
+    if (this.gunGuidePulseMs > 0) {
+      const p = this.gunGuidePulseMs / 1200;
+      const pulse = 0.5 + 0.5 * Math.sin(p * Math.PI * 3);
+      shoulderAlpha = 0.18 + 0.3 * p * (0.65 + 0.35 * pulse); // up to 0.48
+      dashAlpha = 0.14 + 0.24 * p * (0.65 + 0.35 * pulse);
+    } else if (this.gunRangeEnemyFlashMs > 0) {
+      const f = this.gunRangeEnemyFlashMs / 350;
+      shoulderAlpha = 0.18 + 0.14 * f; // up to 0.32
+      dashAlpha = 0.14 + 0.12 * f;
+    }
+
+    const gy = this.displayedGunTriggerY;
+    this.gunGuideLeftShoulder.y = gy;
+    this.gunGuideLeftShoulder.alpha = shoulderAlpha;
+    this.gunGuideRightShoulder.y = gy;
+    this.gunGuideRightShoulder.alpha = shoulderAlpha;
+    for (let i = 0; i < this.gunGuideDashes.length; i++) {
+      const dash = this.gunGuideDashes[i]!;
+      dash.y = gy;
+      dash.alpha = dashAlpha;
+    }
+
+    // 2. Armored Car shoulder warning posts + 0.35s light sweep band
+    const carY = snapshot.effectiveCarTriggerY;
+    const showCarGuide = carY !== null;
+    this.carLeftPostBg.visible = showCarGuide;
+    this.carLeftPostStripe.visible = showCarGuide;
+    this.carRightPostBg.visible = showCarGuide;
+    this.carRightPostStripe.visible = showCarGuide;
+
+    if (showCarGuide) {
+      this.carLeftPostBg.y = carY;
+      this.carLeftPostStripe.y = carY;
+      this.carRightPostBg.y = carY;
+      this.carRightPostStripe.y = carY;
+    }
+
+    if (this.carSweepMs > 0) {
+      this.carSweepMs = Math.max(0, this.carSweepMs - dtMs);
+      const active = showCarGuide && this.carSweepMs > 0;
+      this.carSweepBand.visible = active;
+      if (active && carY !== null) {
+        const p = 1 - this.carSweepMs / 350; // 0 -> 1 over 0.35s
+        const env = Math.sin(p * Math.PI);
+        this.carSweepBand.position.set(LOGICAL_VIEWPORT.width * 0.5, carY);
+        this.carSweepBand.width = LOGICAL_VIEWPORT.width * (0.25 + 0.75 * Math.min(1, p * 1.4));
+        this.carSweepBand.height = 10 + 8 * env;
+        this.carSweepBand.alpha = 0.45 * env;
+      }
+    } else {
+      this.carSweepBand.visible = false;
+    }
+  }
 
   private syncWall(snapshot: BattleSnapshot, dtMs: number): void {
     const ratio = snapshot.maxWallHp > 0 ? snapshot.wallHp / snapshot.maxWallHp : 0;
@@ -1941,14 +2423,25 @@ export class BattleScene {
     }
 
     const emitTrails = dtMs > 0;
+    let projShadowIdx = 0;
+    this.seenDryIceIds.clear();
+
     for (let i = 0; i < count; i++) {
       const p = projectiles[i]!;
       const sp = this.projectilePool[i]!;
       const tex = this.resolveProjectileTexture(p);
       sp.texture = tex;
       sp.visible = true;
-      sp.position.set(p.x, p.y);
+      sp.tint = 0xffffff;
+
       const angle = Number.isFinite(p.angle) ? p.angle : Math.atan2(p.vy, p.vx);
+      const hasParabolicArc = p.arcHeight !== undefined && p.arcHeight > 0;
+      const parabolic = hasParabolicArc
+        ? computeParabolicShellVisual(p.arcHeight ?? 0, p.flightProgress ?? 0)
+        : null;
+      const visualY = p.y + (parabolic ? parabolic.yOffset : 0);
+
+      sp.position.set(p.x, visualY);
       sp.rotation = angle + Math.PI / 2;
 
       const isTracer = p.kind === 'bullet' || p.kind === 'bullet_split';
@@ -1963,9 +2456,33 @@ export class BattleScene {
       } else if (p.kind === 'wind_blade') {
         const s = Math.max(0.68, (p.radius * 2.55) / 104);
         sp.scale.set(s);
-      } else if (p.kind === 'thermobaric' || p.kind === 'dry_ice') {
-        // Bold sculpted 56×116 warhead / crystalline ice lance
-        sp.scale.set(0.84);
+        sp.tint = 0xa7f3d0;
+      } else if (p.kind === 'thermobaric') {
+        const baseScale = p.radius <= 7 ? 0.68 : 0.84;
+        const scaleMult = parabolic ? parabolic.scaleMult : 0.95;
+        sp.scale.set(baseScale * scaleMult);
+      } else if (p.kind === 'dry_ice') {
+        this.seenDryIceIds.add(p.id);
+        const existing = this.prevDryIcePositions.get(p.id);
+        if (existing) {
+          existing.x = p.x;
+          existing.y = p.y;
+        } else {
+          this.prevDryIcePositions.set(p.id, { x: p.x, y: p.y });
+        }
+        if (p.boomerangHover) {
+          // 0.12s apex hover: rapid spin + bright white flash before reversing!
+          sp.rotation = this.clockMs * 0.036 + p.id;
+          sp.blendMode = 'add';
+          sp.tint = 0xffffff;
+          const hoverPulse = 1.12 + 0.14 * Math.sin(this.clockMs * 0.05);
+          sp.scale.set(0.84 * hoverPulse);
+          if (emitTrails) {
+            this.spawnHitSparks(p.x, p.y, 'ice', 2);
+          }
+        } else {
+          sp.scale.set(0.84);
+        }
       } else if (p.kind === 'enemy_volt') {
         const s = Math.max(0.56, (p.radius * 2.4) / 56);
         sp.scale.set(s);
@@ -1973,20 +2490,76 @@ export class BattleScene {
         const s = Math.max(0.56, (p.radius * 2.3) / 48);
         sp.scale.set(s);
       } else {
-        sp.scale.set(0.68);
+        // Drone / napalm / cryo bombs (apply parabolic scale when bomber lobs)
+        const baseScale = 0.68;
+        const scaleMult = parabolic ? parabolic.scaleMult : 1;
+        sp.scale.set(baseScale * scaleMult);
+      }
+
+      // Ground separated shadow for parabolic airborne shells (thermobaric & heavy bomber bombs)
+      if (parabolic) {
+        if (projShadowIdx >= this.projectileShadowPool.length) {
+          const sh = new Sprite(this.tex('shadow_ellipse'));
+          sh.anchor.set(0.5);
+          this.shadowLayer.addChild(sh);
+          this.projectileShadowPool.push(sh);
+        }
+        const sh = this.projectileShadowPool[projShadowIdx++]!;
+        sh.visible = true;
+        sh.position.set(p.x, p.y + 4);
+        const baseW = p.kind === 'thermobaric' ? 38 : 28;
+        sh.width = baseW * parabolic.shadowScale;
+        sh.height = baseW * 0.48 * parabolic.shadowScale;
+        sh.alpha = parabolic.shadowAlpha;
+      }
+
+      // Contracting ground telegraph ring at (targetX, targetY) for thermobaric & drone bombs
+      if (
+        p.targetX !== undefined &&
+        p.targetY !== undefined &&
+        (p.kind === 'thermobaric' ||
+          p.kind === 'drone_bomb' ||
+          p.kind === 'napalm_bomb' ||
+          p.kind === 'cryo_bomb')
+      ) {
+        const targetR = p.kind === 'thermobaric' ? (p.radius <= 7 ? 52 : 76) : p.radius >= 9 ? 78 : 48;
+        const ringVis = computeWarningRingVisual(p.flightProgress ?? 0, targetR);
+        const ringTint =
+          p.kind === 'thermobaric'
+            ? 0xef4444
+            : p.kind === 'napalm_bomb'
+              ? 0xf97316
+              : p.kind === 'cryo_bomb'
+                ? 0x38bdf8
+                : 0xfbbf24;
+        this.allocateWarningRing(p.targetX, p.targetY, ringVis.scale, ringTint, ringVis.alpha);
       }
 
       if (emitTrails) {
-        this.emitProjectileTrail(p, angle);
+        this.emitProjectileTrail(p, angle, visualY);
+      }
+    }
+
+    // Dry-ice endpoint vaporization mist ring when a tracked dry_ice projectile finishes flight
+    for (const [id, pos] of this.prevDryIcePositions) {
+      if (!this.seenDryIceIds.has(id)) {
+        this.prevDryIcePositions.delete(id);
+        if (emitTrails && pos.y >= 100 && pos.y <= 740) {
+          this.spawnExplosionRing(pos.x, pos.y, 44, 'ice');
+          this.spawnBurstParticles(pos.x, pos.y, 'ice', 6);
+        }
       }
     }
 
     for (let i = count; i < this.projectilePool.length; i++) {
       this.projectilePool[i]!.visible = false;
     }
+    for (let i = projShadowIdx; i < this.projectileShadowPool.length; i++) {
+      this.projectileShadowPool[i]!.visible = false;
+    }
   }
 
-  private emitProjectileTrail(p: ProjectileSnapshot, angle: number): void {
+  private emitProjectileTrail(p: ProjectileSnapshot, angle: number, visualY = p.y): void {
     const backX = -Math.cos(angle);
     const backY = -Math.sin(angle);
     const perpX = -backY;
@@ -2000,7 +2573,7 @@ export class BattleScene {
         shard.sprite.texture = this.tex('fx_particle_shard');
         shard.sprite.tint = this.rand() > 0.45 ? 0x7dd3fc : 0xe0f2fe;
         shard.sprite.blendMode = 'add';
-        shard.sprite.position.set(p.x + backX * 26 + perpX * lat, p.y + backY * 26 + perpY * lat);
+        shard.sprite.position.set(p.x + backX * 26 + perpX * lat, visualY + backY * 26 + perpY * lat);
         shard.sprite.rotation = this.rand() * Math.PI * 2;
         shard.sprite.visible = true;
         shard.sprite.alpha = 0.92;
@@ -2021,7 +2594,7 @@ export class BattleScene {
         mist.sprite.texture = this.tex('fx_particle_smoke');
         mist.sprite.tint = 0xbae6fd;
         mist.sprite.blendMode = 'add';
-        mist.sprite.position.set(p.x + backX * 20, p.y + backY * 20);
+        mist.sprite.position.set(p.x + backX * 20, visualY + backY * 20);
         mist.sprite.rotation = this.rand() * Math.PI * 2;
         mist.sprite.visible = true;
         mist.sprite.alpha = 0.45;
@@ -2049,7 +2622,7 @@ export class BattleScene {
         ember.sprite.blendMode = 'add';
         ember.sprite.position.set(
           p.x + backX * nozzleDist + perpX * lat,
-          p.y + backY * nozzleDist + perpY * lat,
+          visualY + backY * nozzleDist + perpY * lat,
         );
         ember.sprite.rotation = angle + Math.PI + (this.rand() - 0.5) * 0.4;
         ember.sprite.visible = true;
@@ -2075,7 +2648,7 @@ export class BattleScene {
         smoke.sprite.blendMode = 'normal';
         smoke.sprite.position.set(
           p.x + backX * (nozzleDist + 8) + perpX * lat,
-          p.y + backY * (nozzleDist + 8) + perpY * lat,
+          visualY + backY * (nozzleDist + 8) + perpY * lat,
         );
         smoke.sprite.rotation = this.rand() * Math.PI * 2;
         smoke.sprite.visible = true;
@@ -2098,7 +2671,7 @@ export class BattleScene {
         mist.sprite.texture = this.tex('fx_particle_smoke');
         mist.sprite.tint = 0x7dd3fc;
         mist.sprite.blendMode = 'add';
-        mist.sprite.position.set(p.x + backX * 14, p.y + backY * 14);
+        mist.sprite.position.set(p.x + backX * 14, visualY + backY * 14);
         mist.sprite.rotation = this.rand() * Math.PI * 2;
         mist.sprite.visible = true;
         mist.sprite.alpha = 0.56;
@@ -2122,7 +2695,7 @@ export class BattleScene {
           flake.sprite.blendMode = 'add';
           flake.sprite.position.set(
             p.x + (this.rand() - 0.5) * 14,
-            p.y + (this.rand() - 0.5) * 14,
+            visualY + (this.rand() - 0.5) * 14,
           );
           flake.sprite.rotation = this.rand() * Math.PI * 2;
           flake.sprite.visible = true;
@@ -2147,7 +2720,7 @@ export class BattleScene {
         ghost.sprite.texture = this.tex('proj_wind_blade');
         ghost.sprite.tint = 0x34d399;
         ghost.sprite.blendMode = 'add';
-        ghost.sprite.position.set(p.x + backX * 12, p.y + backY * 12);
+        ghost.sprite.position.set(p.x + backX * 12, visualY + backY * 12);
         ghost.sprite.rotation = angle + Math.PI / 2;
         ghost.sprite.visible = true;
         ghost.sprite.alpha = 0.42;
@@ -2173,7 +2746,7 @@ export class BattleScene {
         streak.sprite.blendMode = 'add';
         streak.sprite.position.set(
           p.x + backX * 10 + perpX * side * spread,
-          p.y + backY * 10 + perpY * side * spread,
+          visualY + backY * 10 + perpY * side * spread,
         );
         streak.sprite.rotation = angle + Math.PI;
         streak.sprite.visible = true;
@@ -2224,14 +2797,17 @@ export class BattleScene {
       p.sprite.visible = true;
 
       if (kind === 'cyclone') {
-        const isSpark = k % 2 === 0;
-        p.sprite.texture = this.tex(isSpark ? 'fx_particle_spark' : 'fx_particle_shard');
-        p.sprite.tint = this.rand() > 0.4 ? 0x34d399 : 0xa7f3d0;
-        p.sprite.blendMode = 'add';
-        p.baseAlpha = 0.92;
+        const isSmoke = k === 2;
+        const isSpark = !isSmoke && k % 2 === 0;
+        p.sprite.texture = this.tex(
+          isSmoke ? 'fx_particle_smoke' : isSpark ? 'fx_particle_spark' : 'fx_particle_shard',
+        );
+        p.sprite.tint = isSmoke ? 0x94a3b8 : this.rand() > 0.4 ? 0x34d399 : 0xa7f3d0;
+        p.sprite.blendMode = isSmoke ? 'normal' : 'add';
+        p.baseAlpha = isSmoke ? 0.42 : 0.92;
         p.vRot = (this.rand() - 0.5) * 14;
-        p.startScale = isSpark ? 0.55 : 0.42;
-        p.endScale = 0.1;
+        p.startScale = isSmoke ? 0.34 : isSpark ? 0.55 : 0.42;
+        p.endScale = isSmoke ? 0.68 : 0.1;
       } else if (kind === 'fire_tornado') {
         const isSmoke = k === 2 && this.rand() > 0.5;
         p.sprite.texture = this.tex(
@@ -2269,44 +2845,39 @@ export class BattleScene {
     len: number,
     isOrbital: boolean,
     element: ElementType,
+    focusHeat: 0 | 1 | 2 | 3 = 0,
   ): void {
     const ux = dx / len;
     const uy = dy / len;
     const px = -uy;
     const py = ux;
 
-    // Clip ray to visible arena so scorching sparks always land onscreen
-    let tMax = len;
-    if (ux > 1e-4) tMax = Math.min(tMax, (LOGICAL_VIEWPORT.width - 12 - x1) / ux);
-    else if (ux < -1e-4) tMax = Math.min(tMax, (12 - x1) / ux);
-    if (uy > 1e-4) tMax = Math.min(tMax, (LOGICAL_VIEWPORT.height - 16 - y1) / uy);
-    else if (uy < -1e-4) tMax = Math.min(tMax, (16 - y1) / uy);
-    const visLen = Math.max(24, Math.min(len, tMax));
-
-    // 2 scorching sparks tearing off mid-beam + 1-2 intense plasma sparks at visible beam tip/impact
-    const count = isOrbital ? 3 : 2;
-    for (let k = 0; k < count; k++) {
+    // Strict endpoint truncation: emit scorching contact sparks directly at beam endpoint (x2, y2)
+    const endX = x1 + dx;
+    const endY = y1 + dy;
+    const tipCount = isOrbital ? 3 : 2 + (focusHeat >= 2 ? 1 : 0);
+    for (let k = 0; k < tipCount; k++) {
       const p = this.acquireParticle();
       if (!p) break;
-      const isTip = k === count - 1;
-      const distAlong = isTip
-        ? visLen * (isOrbital ? 0.98 : 0.82 + this.rand() * 0.16)
-        : visLen * (0.18 + this.rand() * 0.64);
-      const side = this.rand() > 0.5 ? 1 : -1;
-      const sx = x1 + ux * distAlong + px * (this.rand() - 0.5) * (isOrbital ? 28 : 12);
-      const sy = y1 + uy * distAlong + py * (this.rand() - 0.5) * (isOrbital ? 28 : 12);
+      const isMid = k === 0 && !isOrbital;
+      const sx = isMid
+        ? x1 + ux * len * (0.28 + this.rand() * 0.52) + px * (this.rand() - 0.5) * 10
+        : endX + (this.rand() - 0.5) * 8;
+      const sy = isMid
+        ? y1 + uy * len * (0.28 + this.rand() * 0.52) + py * (this.rand() - 0.5) * 10
+        : endY + (this.rand() - 0.5) * 8;
 
-      const sprayAng = isTip
-        ? this.rand() * Math.PI * 2
-        : Math.atan2(uy, ux) + side * (0.55 + this.rand() * 0.9);
-      const speed = (isTip ? 115 : 85) + this.rand() * 145;
+      const sprayAng = isMid
+        ? Math.atan2(uy, ux) + (this.rand() > 0.5 ? 1 : -1) * (0.55 + this.rand() * 0.85)
+        : this.rand() * Math.PI * 2;
+      const speed = (isMid ? 85 : 120 + focusHeat * 22) + this.rand() * 140;
 
-      p.sprite.texture = this.tex(this.rand() > 0.35 ? 'fx_particle_spark' : 'fx_particle_ember');
+      p.sprite.texture = this.tex(this.rand() > 0.3 ? 'fx_particle_spark' : 'fx_particle_ember');
       p.sprite.tint = isOrbital
         ? this.rand() > 0.45
           ? 0xfef08a
           : 0xf472b6
-        : this.rand() > 0.35
+        : focusHeat >= 2 || this.rand() > 0.4
           ? 0xffffff
           : ELEMENT_TINT[element];
       p.sprite.blendMode = 'add';
@@ -2320,7 +2891,7 @@ export class BattleScene {
       p.gravity = 0;
       p.drag = 0.89;
       p.vRot = 0;
-      p.startScale = isTip ? 0.62 : 0.46;
+      p.startScale = isMid ? 0.44 : 0.58 + focusHeat * 0.08;
       p.endScale = 0.08;
       p.lifeMs = 150 + this.rand() * 110;
       p.maxLifeMs = p.lifeMs;
@@ -2331,10 +2902,18 @@ export class BattleScene {
   private syncHazards(hazards: readonly HazardSnapshot[], dtMs: number, dtSec: number): void {
     let groundIdx = 0;
     let tornadoIdx = 0;
+    let frostBeaconIdx = 0;
+    let empTelegraphIdx = 0;
+    let electricGridIdx = 0;
     let vehIdx = 0;
     let droneIdx = 0;
     let ballIdx = 0;
     let beamIdx = 0;
+    let maxBeamFocusHeat: 0 | 1 | 2 | 3 = 0;
+
+    this.seenEmpTelegraphIds.clear();
+    this.seenBeamIds.clear();
+    this.seenVehicleIds.clear();
 
     for (let i = 0; i < hazards.length; i++) {
       const h = hazards[i]!;
@@ -2400,24 +2979,27 @@ export class BattleScene {
             ? this.blizzardVortexTextures
             : this.cycloneTextures;
 
-        // Smooth 6-frame 3D helical funnel cycle at 16 fps (62.5ms/frame) + GPU EnergyFlow heat refraction
+        // Smooth 6-frame 3D helical funnel cycle at 16 fps + velocity-driven ±10° lean tilt (04 §1)
         const frameIdx = Math.floor(this.clockMs / TORNADO_FRAME_MS + h.id * 1.7) % frames.length;
         const breathe = Math.sin(this.clockMs * 0.013 + h.id * 1.3);
         const targetH = Math.max(156, h.radius * 2.18);
         const baseScale = targetH / 192;
+        const leanRad = computeCycloneLeanRad(h.vx);
+        const swayRad = Math.sin(this.clockMs * 0.0042 + h.id * 1.7) * 0.024;
+        const totalRot = Math.max(-CYCLONE_MAX_LEAN_RAD, Math.min(CYCLONE_MAX_LEAN_RAD, leanRad + swayRad));
 
         tv.funnel.texture = frames[frameIdx]!;
         tv.funnel.visible = true;
         tv.funnel.position.set(h.x, h.y + 8);
         tv.funnel.zIndex = h.y;
-        tv.funnel.rotation = Math.sin(this.clockMs * 0.0042 + h.id * 1.7) * 0.065;
+        tv.funnel.rotation = totalRot;
         tv.funnel.scale.set(
           baseScale * (1 + 0.055 * breathe),
           baseScale * (1 - 0.032 * breathe),
         );
         tv.funnel.alpha = fadeAlpha * 0.98;
 
-        // Ground dark shadow + perspective spinning dark vortex dust & bright elemental ring
+        // Ground dark shadow + perspective spinning vortex debris/smoke & elemental ring
         tv.groundShadow.visible = true;
         tv.groundShadow.position.set(h.x, h.y + 10);
         tv.groundShadow.width = h.radius * 1.7;
@@ -2435,20 +3017,22 @@ export class BattleScene {
         tv.groundAura.height = auraW * 0.46;
         tv.groundAura.alpha = fadeAlpha * (0.42 + 0.1 * breathe);
 
+        const speedMag = Math.hypot(h.vx ?? 0, h.vy ?? 0);
+        const isOrbitHold = speedMag < 35;
         tv.ringContainer.visible = true;
         tv.ringContainer.position.set(h.x, h.y + 7);
         const ringScale = (h.radius * 1.85) / 192;
         tv.outerRing.tint = elemTint;
         tv.outerRing.scale.set(ringScale * (1 + 0.05 * breathe));
-        tv.outerRing.alpha = fadeAlpha * 0.72;
-        tv.outerRing.rotation += dtSec * 7.2;
+        tv.outerRing.alpha = fadeAlpha * 0.74;
+        tv.outerRing.rotation += dtSec * (isOrbitHold ? 10.6 : 7.8);
 
         tv.innerDarkRing.tint = darkRingTint;
         tv.innerDarkRing.scale.set(ringScale * 0.76);
-        tv.innerDarkRing.alpha = fadeAlpha * 0.58;
-        tv.innerDarkRing.rotation -= dtSec * 5.6;
+        tv.innerDarkRing.alpha = fadeAlpha * 0.6;
+        tv.innerDarkRing.rotation -= dtSec * (isOrbitHold ? 8.4 : 6.0);
 
-        // Every 2 frames spray 2-3 spiraling particles climbing up around the funnel
+        // Spray spiraling debris & smoke particles climbing up around the funnel
         if (dtMs > 0 && ((this.renderSeq + h.id) & 1) === 0) {
           this.emitTornadoSpiralParticles(h.kind, h.x, h.y, h.radius, targetH, h.id);
         }
@@ -2467,11 +3051,207 @@ export class BattleScene {
         sp.texture = this.tex(`haz_${h.kind}`);
         sp.visible = true;
         sp.position.set(h.x, h.y);
-        const diameter = Math.max(48, h.radius * 2.15);
+        const boilPulse =
+          h.kind === 'fire_zone' ? 1 + 0.045 * Math.sin(this.clockMs * 0.016 + h.id * 2.1) : 1;
+        const diameter = Math.max(48, h.radius * 2.15) * boilPulse;
         sp.width = diameter;
         sp.height = diameter;
         sp.alpha = fadeAlpha * (h.kind === 'scorched_trail' ? 0.85 : 0.92);
         sp.rotation = (h.id * 1.37) % (Math.PI * 2);
+        if (h.kind === 'fire_zone') {
+          // Oil-sea boiling darkening orange-crimson tint progression (04 §1)
+          const boilPhase = 0.5 + 0.5 * Math.sin(this.clockMs * 0.018 + h.id);
+          sp.tint = lifeRatio > 0.5 ? (boilPhase > 0.5 ? 0xfb923c : 0xf97316) : 0xdc2626;
+          if (dtMs > 0 && ((this.renderSeq + h.id) & 3) === 0) {
+            const p = this.acquireParticle();
+            if (p) {
+              const ang = this.rand() * Math.PI * 2;
+              const rad = this.rand() * h.radius * 0.72;
+              p.sprite.texture = this.tex('fx_particle_ember');
+              p.sprite.tint = this.rand() > 0.4 ? 0xf97316 : 0xfef08a;
+              p.sprite.blendMode = 'add';
+              p.sprite.position.set(h.x + Math.cos(ang) * rad, h.y + Math.sin(ang) * rad);
+              p.sprite.visible = true;
+              p.sprite.alpha = 0.88;
+              p.baseAlpha = 0.88;
+              p.vx = (this.rand() - 0.5) * 18;
+              p.vy = -26 - this.rand() * 28;
+              p.gravity = -16;
+              p.drag = 0.94;
+              p.vRot = (this.rand() - 0.5) * 4;
+              p.startScale = 0.34;
+              p.endScale = 0.08;
+              p.lifeMs = 280 + this.rand() * 140;
+              p.maxLifeMs = p.lifeMs;
+              p.sprite.scale.set(p.startScale);
+            }
+          }
+        } else {
+          sp.tint = 0xffffff;
+        }
+      } else if (h.kind === 'frost_beacon') {
+        if (frostBeaconIdx >= this.frostBeaconPool.length) {
+          const mist = new Sprite(this.tex('haz_cryo_mist'));
+          mist.anchor.set(0.5);
+          mist.visible = false;
+          this.groundHazardLayer.addChild(mist);
+
+          const pulseRing = new Sprite(this.tex('fx_ring_shockwave'));
+          pulseRing.anchor.set(0.5);
+          pulseRing.blendMode = 'add';
+          pulseRing.tint = 0x38bdf8;
+          pulseRing.visible = false;
+          this.groundHazardLayer.addChild(pulseRing);
+
+          const crystal = new Sprite(this.tex('proj_dry_ice'));
+          crystal.anchor.set(0.5, 0.72);
+          crystal.blendMode = 'add';
+          crystal.tint = 0x7dd3fc;
+          crystal.visible = false;
+          this.entityLayer.addChild(crystal);
+
+          this.frostBeaconPool.push({ crystal, mist, pulseRing });
+        }
+        const fb = this.frostBeaconPool[frostBeaconIdx++]!;
+        const elapsedSec = Math.max(0, h.durationSec - h.remainingSec);
+        const pulseCycle = (elapsedSec % 0.9) / 0.9; // 0..1 every 0.9s beacon pulse
+        const shimmer = 0.92 + 0.12 * Math.sin(this.clockMs * 0.016 + h.id);
+
+        fb.mist.visible = true;
+        fb.mist.position.set(h.x, h.y);
+        fb.mist.width = h.radius * 1.95;
+        fb.mist.height = h.radius * 1.95;
+        fb.mist.rotation += dtSec * 0.55;
+        fb.mist.alpha = fadeAlpha * 0.44;
+
+        fb.pulseRing.visible = true;
+        fb.pulseRing.position.set(h.x, h.y);
+        const ringBase = (h.radius * 2.05) / 192;
+        const ringEase = 1 - (1 - pulseCycle) * (1 - pulseCycle);
+        fb.pulseRing.scale.set(ringBase * (0.24 + 0.82 * ringEase));
+        fb.pulseRing.alpha = fadeAlpha * (1 - pulseCycle) * 0.85;
+
+        fb.crystal.visible = true;
+        fb.crystal.position.set(h.x, h.y + Math.sin(this.clockMs * 0.009 + h.id) * 2.5);
+        fb.crystal.zIndex = h.y;
+        fb.crystal.rotation = Math.PI; // Planted vertically tip-down into road
+        fb.crystal.scale.set(0.58 * shimmer, 0.62 * shimmer);
+        fb.crystal.alpha = fadeAlpha * 0.96;
+      } else if (h.kind === 'emp_telegraph') {
+        this.seenEmpTelegraphIds.add(h.id);
+        const existing = this.prevEmpTelegraphs.get(h.id);
+        if (existing) {
+          existing.x = h.x;
+          existing.y = h.y;
+        } else {
+          this.prevEmpTelegraphs.set(h.id, { x: h.x, y: h.y });
+        }
+
+        if (empTelegraphIdx >= this.empTelegraphPool.length) {
+          const verticalArc = new Sprite(this.tex(ARC_FRAMES[0]));
+          verticalArc.anchor.set(0, 0.5);
+          verticalArc.blendMode = 'add';
+          verticalArc.visible = false;
+
+          const glow = new Sprite(this.tex('fx_glow_soft'));
+          glow.anchor.set(0.5);
+          glow.blendMode = 'add';
+          glow.visible = false;
+
+          this.additiveFxLayer.addChild(verticalArc, glow);
+          this.empTelegraphPool.push({ verticalArc, glow });
+        }
+        const et = this.empTelegraphPool[empTelegraphIdx++]!;
+        const progress = h.durationSec > 0 ? 1 - Math.max(0, h.remainingSec / h.durationSec) : 1;
+        const frame = Math.floor(this.clockMs / 35 + h.id) % 3;
+        const strobe = (Math.floor(this.clockMs / 28) & 1) === 0;
+
+        et.verticalArc.texture = this.tex(ARC_FRAMES[frame]!);
+        et.verticalArc.visible = true;
+        et.verticalArc.position.set(h.x, 0);
+        et.verticalArc.rotation = Math.PI * 0.5;
+        et.verticalArc.width = Math.max(40, h.y);
+        et.verticalArc.height = 14 + 10 * progress;
+        et.verticalArc.tint = strobe ? 0xffffff : 0x93c5fd;
+        et.verticalArc.alpha = 0.55 + 0.45 * progress;
+
+        et.glow.visible = true;
+        et.glow.position.set(h.x, h.y);
+        et.glow.tint = strobe ? 0xffffff : 0x38bdf8;
+        et.glow.scale.set(0.45 + 0.55 * progress, (0.45 + 0.55 * progress) * 0.52);
+        et.glow.alpha = 0.48 + 0.45 * progress;
+
+        // Contracting ground telegraph ring (strictly shares 12-slot warningRingPool <= 24 cap)
+        const ringVis = computeWarningRingVisual(progress, h.radius || 55);
+        this.allocateWarningRing(h.x, h.y, ringVis.scale, 0x38bdf8, ringVis.alpha);
+      } else if (h.kind === 'electric_grid') {
+        if (electricGridIdx >= this.electricGridPool.length) {
+          const arcA = new Sprite(this.tex(ARC_FRAMES[0]));
+          arcA.anchor.set(0, 0.5);
+          arcA.blendMode = 'add';
+          arcA.visible = false;
+
+          const arcB = new Sprite(this.tex(ARC_FRAMES[1]));
+          arcB.anchor.set(0, 0.5);
+          arcB.blendMode = 'add';
+          arcB.visible = false;
+
+          const node1 = new Sprite(this.tex('fx_glow_soft'));
+          node1.anchor.set(0.5);
+          node1.blendMode = 'add';
+          node1.visible = false;
+
+          const node2 = new Sprite(this.tex('fx_glow_soft'));
+          node2.anchor.set(0.5);
+          node2.blendMode = 'add';
+          node2.visible = false;
+
+          this.additiveFxLayer.addChild(arcA, arcB, node1, node2);
+          this.electricGridPool.push({ arcA, arcB, node1, node2 });
+        }
+        const eg = this.electricGridPool[electricGridIdx++]!;
+        const x1 = h.x;
+        const y1 = h.y;
+        const x2 = h.x2 ?? h.x;
+        const y2 = h.y2 ?? h.y;
+        const dx = x2 - x1;
+        const dy = y2 - y1;
+        const dist = Math.max(16, Math.hypot(dx, dy));
+        const rot = Math.atan2(dy, dx);
+        const step = Math.floor(this.clockMs / 42 + h.id);
+        const bandH = Math.max(22, (h.width ?? 24) * 1.15);
+
+        eg.arcA.texture = this.tex(ARC_FRAMES[step % 3]!);
+        eg.arcA.visible = true;
+        eg.arcA.position.set(x1, y1);
+        eg.arcA.rotation = rot;
+        eg.arcA.width = dist;
+        eg.arcA.height = bandH;
+        eg.arcA.tint = 0x93c5fd;
+        eg.arcA.alpha = fadeAlpha * 0.92;
+
+        eg.arcB.texture = this.tex(ARC_FRAMES[(step + 1) % 3]!);
+        eg.arcB.visible = true;
+        eg.arcB.position.set(x1, y1);
+        eg.arcB.rotation = rot;
+        eg.arcB.width = dist;
+        eg.arcB.height = bandH * 0.72;
+        eg.arcB.scale.y *= step % 2 === 0 ? 1 : -1;
+        eg.arcB.tint = 0xffffff;
+        eg.arcB.alpha = fadeAlpha * 0.78;
+
+        const nodePulse = 0.42 + 0.14 * Math.sin(this.clockMs * 0.022 + h.id);
+        eg.node1.visible = true;
+        eg.node1.position.set(x1, y1);
+        eg.node1.tint = 0x60a5fa;
+        eg.node1.scale.set(nodePulse);
+        eg.node1.alpha = fadeAlpha * 0.88;
+
+        eg.node2.visible = true;
+        eg.node2.position.set(x2, y2);
+        eg.node2.tint = 0xc084fc;
+        eg.node2.scale.set(nodePulse);
+        eg.node2.alpha = fadeAlpha * 0.88;
       } else if (h.kind === 'armored_car' || h.kind === 'doomsday_tank') {
         if (vehIdx >= this.vehiclePool.length) {
           const sp = new Sprite(this.tex('veh_armored_car'));
@@ -2484,46 +3264,151 @@ export class BattleScene {
         }
         const pair = this.vehiclePool[vehIdx++]!;
         const isTank = h.kind === 'doomsday_tank';
+        const vPhase: VehiclePhase = h.vehiclePhase ?? 'plowing';
+        const pushed = h.pushedCount ?? 0;
+
+        this.seenVehicleIds.add(h.id);
+        const prevPhase = this.vehiclePhaseMap.get(h.id);
+        if (prevPhase !== vPhase) {
+          this.vehiclePhaseMap.set(h.id, vPhase);
+          if (vPhase === 'roll_out') {
+            // Wall gate alert flash + 4px micro screen-shake + 0.35s sweep band (01 §5, 04 §1)
+            this.carSweepMs = 350;
+            this.addShake(4);
+            this.spawnGroundLight(h.x, WALL_Y, 'ordnance', 112, 0.78, 320);
+            this.spawnImpactGlow(h.x, WALL_Y - 8, 'ordnance', 1.12, 260);
+          } else if (vPhase === 'brake_slam') {
+            // Lateral shockwave ring on brake slam
+            const bumperY = h.y - (isTank ? 36 : 26);
+            this.spawnExplosionRing(h.x, bumperY, isTank ? 74 : 54, 'ordnance');
+            this.spawnBurstParticles(h.x, bumperY, 'ordnance', 10);
+          } else if (vPhase === 'retreat') {
+            this.vehicleRetreatMsMap.set(h.id, 0);
+          }
+        }
+
+        const plowVfx = computeCarPlowVfxParams(pushed);
+        const vibX =
+          vPhase === 'plowing'
+            ? Math.sin(this.clockMs * 0.14 + h.id * 3.1) * plowVfx.vibrationPx
+            : 0;
+        const vehScale = isTank ? 0.78 : 0.68;
+        let scaleX = vehScale;
+        let scaleY = vehScale;
+        let vehAlpha = 1;
+
+        if (vPhase === 'brake_slam') {
+          // Forward pitch squash on hard stop (scaleY: 0.92)
+          scaleX = vehScale * 1.05;
+          scaleY = vehScale * CAR_BRAKE_SLAM_SCALE_Y;
+        } else if (vPhase === 'retreat') {
+          const prevRetreatMs = this.vehicleRetreatMsMap.get(h.id) ?? 0;
+          const nextRetreatMs = prevRetreatMs + dtMs;
+          this.vehicleRetreatMsMap.set(h.id, nextRetreatMs);
+          vehAlpha = Math.max(0.05, 1 - nextRetreatMs / 450);
+        }
+
         pair.sprite.texture = this.tex(isTank ? 'veh_doomsday_tank' : 'veh_armored_car');
         pair.sprite.visible = true;
-        // Lock strictly to h.x (zero lateral wobble) so heavy vehicles charge on a crisp straight rail
-        pair.sprite.position.set(h.x, h.y);
+        pair.sprite.position.set(h.x + vibX, h.y);
         pair.sprite.zIndex = h.y;
-        const vehScale = isTank ? 0.78 : 0.68;
-        pair.sprite.scale.set(vehScale);
+        pair.sprite.scale.set(scaleX, scaleY);
+        pair.sprite.alpha = vehAlpha;
         pair.sprite.rotation = (h.angle ?? -Math.PI / 2) + Math.PI / 2;
 
         pair.shadow.visible = true;
         pair.shadow.position.set(h.x, h.y + 12);
         pair.shadow.width = isTank ? 116 : 92;
         pair.shadow.height = isTank ? 58 : 46;
-        pair.shadow.alpha = 0.62;
+        pair.shadow.alpha = 0.62 * vehAlpha;
 
-        // Symmetric rear tire dust trail emphasizing straight high-speed momentum
-        if (dtMs > 0 && ((this.renderSeq + h.id) & 1) === 0) {
+        if (dtMs > 0) {
           const wheelHalf = isTank ? 24 : 18;
           const rearY = h.y + (isTank ? 42 : 34);
-          for (const side of [-1, 1]) {
-            const p = this.acquireParticle();
-            if (!p) break;
-            p.sprite.texture = this.tex('fx_particle_smoke');
-            p.sprite.tint = 0x94a3b8;
-            p.sprite.blendMode = 'normal';
-            p.sprite.position.set(h.x + side * wheelHalf, rearY);
-            p.sprite.rotation = this.rand() * Math.PI * 2;
-            p.sprite.visible = true;
-            p.sprite.alpha = 0.34;
-            p.baseAlpha = 0.34;
-            p.vx = side * (6 + this.rand() * 8);
-            p.vy = 28 + this.rand() * 24;
-            p.gravity = 0;
-            p.drag = 0.92;
-            p.vRot = (this.rand() - 0.5) * 3;
-            p.startScale = isTank ? 0.28 : 0.22;
-            p.endScale = isTank ? 0.62 : 0.48;
-            p.lifeMs = 240 + this.rand() * 90;
-            p.maxLifeMs = p.lifeMs;
-            p.sprite.scale.set(p.startScale);
+
+          if (vPhase === 'retreat') {
+            // White smoke fade-out exhaust during retreat
+            if (((this.renderSeq + h.id) & 1) === 0) {
+              for (const side of [-1, 1]) {
+                const p = this.acquireParticle();
+                if (!p) break;
+                p.sprite.texture = this.tex('fx_particle_smoke');
+                p.sprite.tint = 0xe2e8f0;
+                p.sprite.blendMode = 'normal';
+                p.sprite.position.set(h.x + side * wheelHalf, rearY);
+                p.sprite.rotation = this.rand() * Math.PI * 2;
+                p.sprite.visible = true;
+                p.sprite.alpha = 0.54 * vehAlpha;
+                p.baseAlpha = 0.54 * vehAlpha;
+                p.vx = side * (12 + this.rand() * 14);
+                p.vy = -12 + (this.rand() - 0.5) * 16;
+                p.gravity = -14;
+                p.drag = 0.93;
+                p.vRot = (this.rand() - 0.5) * 3;
+                p.startScale = 0.34;
+                p.endScale = 0.78;
+                p.lifeMs = 280 + this.rand() * 100;
+                p.maxLifeMs = p.lifeMs;
+                p.sprite.scale.set(p.startScale);
+              }
+            }
+          } else if (vPhase === 'plowing' || vPhase === 'roll_out') {
+            // Tread dust scaled by pushedCount
+            const dustEveryFrame = pushed >= 3 || ((this.renderSeq + h.id) & 1) === 0;
+            if (dustEveryFrame) {
+              for (const side of [-1, 1]) {
+                const p = this.acquireParticle();
+                if (!p) break;
+                p.sprite.texture = this.tex('fx_particle_smoke');
+                p.sprite.tint = pushed > 0 ? 0xcbd5e1 : 0x94a3b8;
+                p.sprite.blendMode = 'normal';
+                p.sprite.position.set(h.x + side * wheelHalf, rearY);
+                p.sprite.rotation = this.rand() * Math.PI * 2;
+                p.sprite.visible = true;
+                p.sprite.alpha = Math.min(0.62, 0.34 * plowVfx.dustScaleMult);
+                p.baseAlpha = p.sprite.alpha;
+                p.vx = side * (8 + this.rand() * 14) * plowVfx.dustScaleMult;
+                p.vy = 28 + this.rand() * 24;
+                p.gravity = 0;
+                p.drag = 0.92;
+                p.vRot = (this.rand() - 0.5) * 3.5;
+                p.startScale = (isTank ? 0.28 : 0.22) * plowVfx.dustScaleMult;
+                p.endScale = (isTank ? 0.62 : 0.48) * plowVfx.dustScaleMult;
+                p.lifeMs = 240 + this.rand() * 90;
+                p.maxLifeMs = p.lifeMs;
+                p.sprite.scale.set(p.startScale);
+              }
+            }
+
+            // Front impact sparks scaled by pushedCount
+            if (vPhase === 'plowing' && plowVfx.sparkCount > 0) {
+              const bumperY = h.y - (isTank ? 36 : 26);
+              for (let s = 0; s < plowVfx.sparkCount; s++) {
+                const p = this.acquireParticle();
+                if (!p) break;
+                const spreadX = (this.rand() - 0.5) * (isTank ? 72 : 46);
+                const sprayAng = -Math.PI * 0.5 + (this.rand() - 0.5) * 2.1;
+                const spd = 110 + this.rand() * 140;
+                p.sprite.texture = this.tex('fx_particle_spark');
+                p.sprite.tint = this.rand() > 0.35 ? 0xfbbf24 : 0xffffff;
+                p.sprite.blendMode = 'add';
+                p.sprite.position.set(h.x + spreadX, bumperY);
+                p.sprite.rotation = sprayAng;
+                p.sprite.visible = true;
+                p.sprite.alpha = 0.96;
+                p.baseAlpha = 0.96;
+                p.vx = Math.cos(sprayAng) * spd;
+                p.vy = Math.sin(sprayAng) * spd;
+                p.gravity = 120;
+                p.drag = 0.9;
+                p.vRot = 0;
+                p.startScale = 0.46 + this.rand() * 0.16;
+                p.endScale = 0.08;
+                p.lifeMs = 150 + this.rand() * 90;
+                p.maxLifeMs = p.lifeMs;
+                p.sprite.scale.set(p.startScale);
+              }
+            }
           }
         }
       } else if (h.kind === 'drone') {
@@ -2538,19 +3423,21 @@ export class BattleScene {
         }
         const pair = this.dronePool[droneIdx++]!;
         const frame = Math.floor(this.clockMs * 0.022) % 2;
+        const orient = computeDroneOrientation(h.vx, h.vy, h.angle);
         pair.sprite.texture = this.tex(DRONE_FRAMES[frame]!);
         pair.sprite.visible = true;
         const bob = Math.sin(this.clockMs * 0.01 + h.id) * 3.5;
         pair.sprite.position.set(h.x, h.y + bob);
-        pair.sprite.scale.set(0.72);
-        pair.sprite.rotation = Math.sin(this.clockMs * 0.005 + h.id) * 0.1;
+        pair.sprite.scale.set(0.72 * orient.bankScaleX, 0.72);
+        pair.sprite.rotation = orient.rotation;
 
+        // High-altitude ground shadow offset +42px (04 §1)
         pair.shadow.visible = true;
-        pair.shadow.position.set(h.x, h.y + 34);
-        pair.shadow.width = 52;
-        pair.shadow.height = 24;
-        pair.shadow.alpha = 0.36;
-      } else if (h.kind === 'ball_lightning') {
+        pair.shadow.position.set(h.x + 12, h.y + DRONE_SHADOW_OFFSET_Y);
+        pair.shadow.width = 48;
+        pair.shadow.height = 22;
+        pair.shadow.alpha = 0.34;
+      } else if (h.kind === 'ball_lightning' || h.kind === 'arc_orb') {
         if (ballIdx >= this.ballLightningPool.length) {
           const sp = new Sprite(this.tex('haz_ball_lightning'));
           sp.anchor.set(0.5);
@@ -2559,14 +3446,23 @@ export class BattleScene {
           this.ballLightningPool.push(sp);
         }
         const sp = this.ballLightningPool[ballIdx++]!;
+        const isArcOrb = h.kind === 'arc_orb';
         sp.visible = true;
         sp.position.set(h.x, h.y);
-        const pulse = 0.92 + 0.14 * Math.sin(this.clockMs * 0.024 + h.id);
-        const d = Math.max(46, h.radius * 2.2) * pulse;
+        const pulse = 0.92 + 0.16 * Math.sin(this.clockMs * 0.028 + h.id);
+        const d = Math.max(isArcOrb ? 38 : 46, h.radius * 2.2) * pulse;
         sp.width = d;
         sp.height = d;
-        sp.rotation += dtSec * 6;
+        sp.tint = isArcOrb ? 0xa78bfa : 0xffffff;
+        sp.rotation += dtSec * (isArcOrb ? 10 : 6);
         sp.alpha = fadeAlpha;
+
+        // Bouncing arc_orb trailing jittering arcs (arc_0..2 via arcPool)
+        if (isArcOrb && dtMs > 0 && ((this.renderSeq + h.id) % 3) === 0) {
+          const tx = h.x - (h.vx ?? 0) * 0.075 + (this.rand() - 0.5) * 14;
+          const ty = h.y - (h.vy ?? 0) * 0.075 + (this.rand() - 0.5) * 14;
+          this.spawnChainArc(tx, ty, h.x, h.y, 'electric');
+        }
       } else if (h.kind === 'beam_ray' || h.kind === 'orbital_laser') {
         if (beamIdx >= this.beamPool.length) {
           const outerBeam = new Sprite(this.tex('beam_segment'));
@@ -2628,8 +3524,6 @@ export class BattleScene {
         b.coreBeam.visible = true;
         b.capStart.visible = true;
         b.startGlow.visible = true;
-        b.startRayA.visible = true;
-        b.startRayB.visible = true;
         b.capEnd.visible = true;
 
         const x1 = h.x;
@@ -2639,13 +3533,13 @@ export class BattleScene {
             ? h.x2
             : isOrbital
               ? h.x
-              : h.x + Math.cos(h.angle ?? -Math.PI / 2) * 860;
+              : h.x + Math.cos(h.angle ?? -Math.PI / 2) * 780;
         const y2 =
           h.y2 !== undefined
             ? h.y2
             : isOrbital
               ? h.y
-              : h.y + Math.sin(h.angle ?? -Math.PI / 2) * 860;
+              : Math.max(100, h.y + Math.sin(h.angle ?? -Math.PI / 2) * 780);
 
         const dx = x2 - x1;
         const dy = y2 - y1;
@@ -2654,70 +3548,160 @@ export class BattleScene {
         const perpX = -dy / len;
         const perpY = dx / len;
 
-        // Dual-core beam: broad pulsating outer plasma halo + intensely jittering white-hot inner core
-        const outerPulse = 0.88 + 0.2 * Math.sin(this.clockMs * 0.045 + h.id);
-        const coreJitter = 0.72 + 0.52 * this.rand();
-        const lateralJitter = (this.rand() - 0.5) * 3.4;
-        const baseW = h.width ?? (isOrbital ? 90 : 28);
-        const outerW = baseW * 1.85 * outerPulse;
-        const coreW = baseW * 0.5 * coreJitter;
-        const tint = isOrbital ? 0xfef08a : ELEMENT_TINT[h.element];
+        const elapsedSec = Math.max(0, h.durationSec - h.remainingSec);
+        const isAcquiring = !isOrbital && elapsedSec < BEAM_ACQUIRE_VISUAL_SEC;
+        const focusHeat: 0 | 1 | 2 | 3 = h.focusHeat ?? 0;
+        if (!isOrbital) {
+          this.seenBeamIds.add(h.id);
+          if (focusHeat > maxBeamFocusHeat) {
+            maxBeamFocusHeat = focusHeat;
+          }
+          // End meltdown shockwave ring when focused beam enters final end_burst window
+          if (
+            h.remainingSec <= BEAM_END_BURST_VISUAL_SEC &&
+            focusHeat >= 1 &&
+            !this.beamEndBurstTriggered.has(h.id)
+          ) {
+            this.beamEndBurstTriggered.add(h.id);
+            this.spawnExplosionRing(x2, y2, 68, 'energy');
+            this.spawnImpactGlow(x2, y2, 'energy', 1.25, 220);
+          }
+        }
 
-        b.outerBeam.position.set(x1, y1);
-        b.outerBeam.rotation = rot;
-        b.outerBeam.width = outerW;
-        b.outerBeam.height = len;
-        b.outerBeam.alpha = fadeAlpha * 0.84;
-        b.outerBeam.tint = isOrbital ? 0xf59e0b : tint;
+        if (isAcquiring) {
+          // 0.08s thin acquisition aim laser before full beam ignition (04 §1)
+          const acqP = elapsedSec / BEAM_ACQUIRE_VISUAL_SEC;
+          b.outerBeam.position.set(x1, y1);
+          b.outerBeam.rotation = rot;
+          b.outerBeam.width = 6 + 4 * acqP;
+          b.outerBeam.height = len;
+          b.outerBeam.alpha = 0.52 + 0.32 * acqP;
+          b.outerBeam.tint = 0xf472b6;
 
-        b.coreBeam.position.set(x1 + perpX * lateralJitter, y1 + perpY * lateralJitter);
-        b.coreBeam.rotation = rot;
-        b.coreBeam.width = coreW;
-        b.coreBeam.height = len;
-        b.coreBeam.alpha = fadeAlpha * (0.85 + 0.15 * this.rand());
-        b.coreBeam.tint = 0xffffff;
+          b.coreBeam.position.set(x1, y1);
+          b.coreBeam.rotation = rot;
+          b.coreBeam.width = 2.4;
+          b.coreBeam.height = len;
+          b.coreBeam.alpha = 0.85;
+          b.coreBeam.tint = 0xffffff;
 
-        // High-energy muzzle charge starburst at beam origin
-        const starPulse = 0.85 + 0.32 * this.rand();
-        b.startGlow.position.set(x1, y1);
-        b.startGlow.width = outerW * 1.85 * starPulse;
-        b.startGlow.height = outerW * 1.85 * starPulse;
-        b.startGlow.alpha = fadeAlpha * 0.72;
-        b.startGlow.tint = tint;
+          b.startGlow.position.set(x1, y1);
+          b.startGlow.width = 24;
+          b.startGlow.height = 24;
+          b.startGlow.alpha = 0.55;
+          b.startGlow.tint = 0xf472b6;
 
-        b.capStart.position.set(x1, y1);
-        b.capStart.width = outerW * 1.05 * starPulse;
-        b.capStart.height = outerW * 1.05 * starPulse;
-        b.capStart.alpha = fadeAlpha * 0.96;
-        b.capStart.tint = 0xffffff;
+          b.capStart.position.set(x1, y1);
+          b.capStart.width = 16;
+          b.capStart.height = 16;
+          b.capStart.alpha = 0.75;
+          b.capStart.tint = 0xffffff;
 
-        const rayRot = this.clockMs * 0.012 + h.id;
-        const rayLen = outerW * (1.25 + 0.45 * this.rand());
-        const rayThick = Math.max(8, baseW * 0.36);
-        b.startRayA.position.set(x1, y1);
-        b.startRayA.rotation = rayRot;
-        b.startRayA.width = rayLen;
-        b.startRayA.height = rayThick;
-        b.startRayA.alpha = fadeAlpha * 0.92;
+          b.startRayA.visible = false;
+          b.startRayB.visible = false;
 
-        b.startRayB.position.set(x1, y1);
-        b.startRayB.rotation = rayRot + Math.PI * 0.5;
-        b.startRayB.width = rayLen * 0.9;
-        b.startRayB.height = rayThick;
-        b.startRayB.alpha = fadeAlpha * 0.92;
+          b.capEnd.position.set(x2, y2);
+          b.capEnd.width = 20;
+          b.capEnd.height = 20;
+          b.capEnd.alpha = 0.82;
+          b.capEnd.tint = 0xffffff;
+        } else {
+          b.startRayA.visible = true;
+          b.startRayB.visible = true;
 
-        b.capEnd.position.set(x2, y2);
-        b.capEnd.width = outerW * 1.45 * starPulse;
-        b.capEnd.height = outerW * 1.45 * starPulse;
-        b.capEnd.alpha = fadeAlpha;
-        b.capEnd.tint = tint;
+          // Dual-core beam + focusHeat narrowing & incandescent white core (04 §1)
+          const outerPulse = 0.88 + 0.2 * Math.sin(this.clockMs * 0.045 + h.id);
+          const coreJitter = 0.76 + 0.44 * this.rand();
+          const lateralJitter = (this.rand() - 0.5) * (focusHeat >= 2 ? 2.2 : 3.4);
+          const baseW = h.width ?? (isOrbital ? 90 : 28);
+          const focusVis = isOrbital
+            ? { widthMult: 1, coreRatio: 0.5, outerTint: 0xf59e0b, coreAlpha: 0.92 }
+            : computeBeamFocusVisual(baseW, focusHeat);
+          const outerW = baseW * 1.85 * focusVis.widthMult * outerPulse;
+          const coreW = baseW * focusVis.coreRatio * coreJitter;
+          const tint = isOrbital ? 0xfef08a : focusHeat > 0 ? focusVis.outerTint : ELEMENT_TINT[h.element];
 
-        // Continuous ionizing scorching sparks along visible mid-section & beam end
-        if (dtMs > 0) {
-          this.emitBeamSparks(x1, y1, dx, dy, len, isOrbital, h.element);
+          b.outerBeam.position.set(x1, y1);
+          b.outerBeam.rotation = rot;
+          b.outerBeam.width = outerW;
+          b.outerBeam.height = len;
+          b.outerBeam.alpha = fadeAlpha * 0.86;
+          b.outerBeam.tint = isOrbital ? 0xf59e0b : tint;
+
+          b.coreBeam.position.set(x1 + perpX * lateralJitter, y1 + perpY * lateralJitter);
+          b.coreBeam.rotation = rot;
+          b.coreBeam.width = coreW;
+          b.coreBeam.height = len;
+          b.coreBeam.alpha = fadeAlpha * focusVis.coreAlpha;
+          b.coreBeam.tint = 0xffffff;
+
+          // High-energy muzzle charge starburst at beam origin
+          const starPulse = 0.85 + 0.32 * this.rand();
+          b.startGlow.position.set(x1, y1);
+          b.startGlow.width = outerW * 1.85 * starPulse;
+          b.startGlow.height = outerW * 1.85 * starPulse;
+          b.startGlow.alpha = fadeAlpha * 0.72;
+          b.startGlow.tint = tint;
+
+          b.capStart.position.set(x1, y1);
+          b.capStart.width = outerW * 1.05 * starPulse;
+          b.capStart.height = outerW * 1.05 * starPulse;
+          b.capStart.alpha = fadeAlpha * 0.96;
+          b.capStart.tint = 0xffffff;
+
+          const rayRot = this.clockMs * 0.012 + h.id;
+          const rayLen = outerW * (1.25 + 0.45 * this.rand());
+          const rayThick = Math.max(8, baseW * 0.36);
+          b.startRayA.position.set(x1, y1);
+          b.startRayA.rotation = rayRot;
+          b.startRayA.width = rayLen;
+          b.startRayA.height = rayThick;
+          b.startRayA.alpha = fadeAlpha * 0.92;
+
+          b.startRayB.position.set(x1, y1);
+          b.startRayB.rotation = rayRot + Math.PI * 0.5;
+          b.startRayB.width = rayLen * 0.9;
+          b.startRayB.height = rayThick;
+          b.startRayB.alpha = fadeAlpha * 0.92;
+
+          b.capEnd.position.set(x2, y2);
+          b.capEnd.width = outerW * (1.45 + focusHeat * 0.12) * starPulse;
+          b.capEnd.height = outerW * (1.45 + focusHeat * 0.12) * starPulse;
+          b.capEnd.alpha = fadeAlpha;
+          b.capEnd.tint = focusHeat >= 2 ? 0xffffff : tint;
+
+          // Contact scorching sparks strictly at beam endpoint (x2, y2)
+          if (dtMs > 0) {
+            this.emitBeamSparks(x1, y1, dx, dy, len, isOrbital, h.element, focusHeat);
+          }
         }
       }
     }
+
+    // Trigger heavy EMP pillar drop at exact moment each 0.18s emp_telegraph finishes!
+    this.hasActiveEmpTelegraph = empTelegraphIdx > 0;
+    for (const [id, pos] of this.prevEmpTelegraphs) {
+      if (!this.seenEmpTelegraphIds.has(id)) {
+        this.prevEmpTelegraphs.delete(id);
+        this.spawnEmpPillar(pos.x, pos.y);
+      }
+    }
+
+    // Cleanup ended beams & vehicles from phase trackers
+    for (const id of this.beamEndBurstTriggered) {
+      if (!this.seenBeamIds.has(id)) {
+        this.beamEndBurstTriggered.delete(id);
+      }
+    }
+    for (const id of this.vehiclePhaseMap.keys()) {
+      if (!this.seenVehicleIds.has(id)) {
+        this.vehiclePhaseMap.delete(id);
+        this.vehicleRetreatMsMap.delete(id);
+      }
+    }
+
+    // Modulate live beam_hum audio playback rate by current max focusHeat (0.94x -> 1.18x)
+    getAudioManager().updateBeamFocusHeat(maxBeamFocusHeat);
 
     if (this.shaderSuite.energyFlow) {
       this.shaderSuite.energyFlow.enabled = tornadoIdx > 0;
@@ -2732,6 +3716,24 @@ export class BattleScene {
     }
     for (let i = groundIdx; i < this.groundHazardPool.length; i++) {
       this.groundHazardPool[i]!.visible = false;
+    }
+    for (let i = frostBeaconIdx; i < this.frostBeaconPool.length; i++) {
+      const fb = this.frostBeaconPool[i]!;
+      fb.crystal.visible = false;
+      fb.mist.visible = false;
+      fb.pulseRing.visible = false;
+    }
+    for (let i = empTelegraphIdx; i < this.empTelegraphPool.length; i++) {
+      const et = this.empTelegraphPool[i]!;
+      et.verticalArc.visible = false;
+      et.glow.visible = false;
+    }
+    for (let i = electricGridIdx; i < this.electricGridPool.length; i++) {
+      const eg = this.electricGridPool[i]!;
+      eg.arcA.visible = false;
+      eg.arcB.visible = false;
+      eg.node1.visible = false;
+      eg.node2.visible = false;
     }
     for (let i = vehIdx; i < this.vehiclePool.length; i++) {
       this.vehiclePool[i]!.sprite.visible = false;
@@ -2764,7 +3766,16 @@ export class BattleScene {
     this.focusReticleSprite.rotation += dtSec * 2.4;
     const pulse = 0.56 + 0.08 * Math.sin(this.clockMs * 0.014);
     this.focusReticleSprite.scale.set(pulse);
-    this.focusReticleSprite.alpha = Math.min(1, snapshot.focusRemainingSec * 2);
+    if (snapshot.focusOutOfGunRange) {
+      // Out of main gun range: cyan-blue pulsing reticle indicating remote skills respond first (01 §3.3)
+      this.focusReticleSprite.tint = 0x38bdf8;
+      const blink = 0.56 + 0.28 * Math.sin(this.clockMs * 0.018);
+      this.focusReticleSprite.alpha = Math.min(1, snapshot.focusRemainingSec * 2) * blink;
+    } else {
+      // Inside gun trigger zone: solid amber focus lock ring
+      this.focusReticleSprite.tint = 0xf59e0b;
+      this.focusReticleSprite.alpha = Math.min(1, snapshot.focusRemainingSec * 2);
+    }
   }
 
   // ==========================================================================
@@ -2802,8 +3813,12 @@ export class BattleScene {
         case 'skill_cast': {
           const tx = ev.targetX ?? ev.x;
           const ty = ev.targetY ?? ev.y;
-          if (ev.skillId === 'emp_strike') {
+          if (ev.skillId === 'emp_strike' && !this.hasActiveEmpTelegraph) {
+            // Defer heavy sky pillar to telegraph expiry when emp_telegraph hazard is present
             this.spawnEmpPillar(tx, ty);
+          }
+          if (ev.skillId === 'armored_car' && this.carSweepMs <= 0) {
+            this.carSweepMs = 350;
           }
           if (this.currentCoreId) {
             const strong = matchesCoreSkill(
@@ -3231,17 +4246,19 @@ export class BattleScene {
     const dx = x2 - x1;
     const dy = y2 - y1;
     const dist = Math.max(12, Math.hypot(dx, dy));
+    const isFineLaser = element === 'energy';
+    slot.isLaser = isFineLaser;
     slot.frameIdx = Math.floor(this.rand() * 3) % 3;
-    slot.sprite.texture = this.tex(ARC_FRAMES[slot.frameIdx]!);
+    slot.sprite.texture = this.tex(isFineLaser ? 'pixel_white' : ARC_FRAMES[slot.frameIdx]!);
     slot.sprite.position.set(x1, y1);
     slot.sprite.rotation = Math.atan2(dy, dx);
     slot.sprite.width = dist;
-    slot.sprite.height = Math.min(64, Math.max(32, dist * 0.34));
-    slot.sprite.tint = element === 'energy' ? 0xf472b6 : 0xffffff;
+    slot.sprite.height = isFineLaser ? 4.5 : Math.min(64, Math.max(32, dist * 0.34));
+    slot.sprite.tint = isFineLaser ? 0xf9a8d4 : 0xffffff;
     slot.sprite.alpha = 1;
     slot.sprite.visible = true;
-    slot.lifeMs = 170;
-    slot.maxLifeMs = 170;
+    slot.lifeMs = isFineLaser ? 125 : 170;
+    slot.maxLifeMs = slot.lifeMs;
     slot.swapElapsedMs = 0;
   }
 
@@ -3718,9 +4735,11 @@ export class BattleScene {
 
     const style = DAMAGE_STYLE_MAP[popup.kind];
     const isPunchy = popup.kind === 'crit' || popup.kind === 'execute';
+    const rawY = popup.y - 16 + (this.rand() - 0.5) * 10;
     slot.active = true;
     slot.x = popup.x + (this.rand() - 0.5) * 28;
-    slot.y = popup.y - 16 + (this.rand() - 0.5) * 10;
+    // Anti-occlusion clamp below top HUD (108px) or compact Boss bar (148px) (04 §1.2)
+    slot.y = clampDamageTextSpawnY(rawY, this.isBossActive);
     slot.vx = (this.rand() - 0.5) * 20;
     slot.risePx = style.risePx;
     slot.lifeMs = style.lifeMs;
@@ -3841,11 +4860,13 @@ export class BattleScene {
         a.sprite.visible = false;
         continue;
       }
-      a.swapElapsedMs += dtMs;
-      if (a.swapElapsedMs >= 50) {
-        a.swapElapsedMs = 0;
-        a.frameIdx = (a.frameIdx + 1) % 3;
-        a.sprite.texture = this.tex(ARC_FRAMES[a.frameIdx]!);
+      if (!a.isLaser) {
+        a.swapElapsedMs += dtMs;
+        if (a.swapElapsedMs >= 50) {
+          a.swapElapsedMs = 0;
+          a.frameIdx = (a.frameIdx + 1) % 3;
+          a.sprite.texture = this.tex(ARC_FRAMES[a.frameIdx]!);
+        }
       }
       a.sprite.alpha = Math.min(1, (a.lifeMs / a.maxLifeMs) * 1.4);
     }
@@ -3963,6 +4984,8 @@ export class BattleScene {
 
   private updateDamageTexts(dtMs: number): void {
     const dtSec = dtMs / 1000;
+    const safeMinY =
+      (this.isBossActive ? DAMAGE_TEXT_BOSS_SAFE_MIN_Y : DAMAGE_TEXT_SAFE_MIN_Y) - 8;
     for (let i = 0; i < this.damageTexts.length; i++) {
       const d = this.damageTexts[i]!;
       if (!d.active) continue;
@@ -3975,7 +4998,7 @@ export class BattleScene {
       const p = 1 - d.lifeMs / d.maxLifeMs;
       const easeOut = 1 - (1 - p) * (1 - p);
       d.x += d.vx * dtSec;
-      d.text.position.set(d.x, d.y - d.risePx * easeOut);
+      d.text.position.set(d.x, Math.max(safeMinY, d.y - d.risePx * easeOut));
 
       let scale: number;
       if (d.isPunchy) {

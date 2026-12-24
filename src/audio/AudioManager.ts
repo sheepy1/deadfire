@@ -33,11 +33,30 @@ export interface ThrottledSoundCommand {
   sfx: SfxId;
   rate: number;
   volume: number;
+  /** Optional smooth fade-out tail envelope in milliseconds (zero new MP3s). */
+  fadeOutMs?: number;
+}
+
+export interface AudioEnvelopeContext {
+  /** Active beam focus heating stage (0..3), smoothly pushes beam_hum rate 0.94x -> 1.18x */
+  beamFocusHeat?: 0 | 1 | 2 | 3;
 }
 
 export const MAX_SAME_SFX_PER_FRAME = 3;
 export const PITCH_JITTER_MIN = 0.94;
 export const PITCH_JITTER_MAX = 1.06;
+
+/** v0.3.1 zero-new-MP3 audio envelope constants (04 §1.1) */
+export const CAR_ENGINE_PITCH_RATE = 0.62;
+export const EMP_TELEGRAPH_PITCH_RATE = 1.22;
+export const BEAM_HEAT_RATE_TABLE = [0.94, 1.02, 1.1, 1.18] as const;
+
+export function computeBeamFocusHeatRate(focusHeat: 0 | 1 | 2 | 3): number {
+  if (focusHeat <= 0) return BEAM_HEAT_RATE_TABLE[0];
+  if (focusHeat === 1) return BEAM_HEAT_RATE_TABLE[1];
+  if (focusHeat === 2) return BEAM_HEAT_RATE_TABLE[2];
+  return BEAM_HEAT_RATE_TABLE[3];
+}
 
 const MUTE_STORAGE_KEY = 'deadfire:audio_muted';
 
@@ -109,9 +128,15 @@ const CLIMAX_DUCK_SFX = new Set<SfxId>([
 interface MappedSfx {
   sfx: SfxId;
   volume: number;
+  /** Optional custom center pitch rate (multiplied by ±6% jitter unless exactRate is true). */
+  rateBase?: number;
+  /** When true, use rateBase verbatim without ±6% jitter (e.g. monotonic beam focus heat ramp). */
+  exactRate?: boolean;
+  /** Optional fade-out envelope duration in milliseconds. */
+  fadeOutMs?: number;
 }
 
-function mapEventToSfx(ev: BattleEvent): MappedSfx | null {
+function mapEventToSfx(ev: BattleEvent, context?: AudioEnvelopeContext): MappedSfx | null {
   switch (ev.type) {
     case 'gun_fire':
       return { sfx: 'gun_fire', volume: ev.barrage ? 0.58 : 0.44 };
@@ -123,13 +148,31 @@ function mapEventToSfx(ev: BattleEvent): MappedSfx | null {
         case 'dry_ice':
           return { sfx: 'ice_crack', volume: 0.68 };
         case 'emp_strike':
-          return { sfx: 'emp_zap', volume: 0.72 };
+          // 0.18s telegraph warning arc: lighter, shorter high-pitched zap before heavy bolt drop
+          return {
+            sfx: 'emp_zap',
+            volume: 0.44,
+            rateBase: EMP_TELEGRAPH_PITCH_RATE,
+            fadeOutMs: 140,
+          };
         case 'beam_ray':
-          return { sfx: 'beam_hum', volume: 0.68 };
+          // Beam hum smoothly ramps 0.94x -> 1.18x across focusHeat 0..3
+          return {
+            sfx: 'beam_hum',
+            volume: 0.68,
+            rateBase: computeBeamFocusHeatRate(context?.beamFocusHeat ?? 0),
+            exactRate: true,
+          };
         case 'cyclone':
           return { sfx: 'cyclone_whoosh', volume: 0.66 };
         case 'armored_car':
-          return { sfx: 'wall_hit', volume: 0.58 };
+          // Armored car rollout low growl: wall_hit pitched down to ~0.62x with prolonged envelope
+          return {
+            sfx: 'wall_hit',
+            volume: 0.72,
+            rateBase: CAR_ENGINE_PITCH_RATE,
+            fadeOutMs: 420,
+          };
         case 'drone_strike':
           return { sfx: 'gun_fire', volume: 0.52 };
         default:
@@ -152,6 +195,15 @@ function mapEventToSfx(ev: BattleEvent): MappedSfx | null {
     case 'explosion':
       if (ev.element === 'ice') return { sfx: 'ice_crack', volume: ev.big ? 0.86 : 0.7 };
       if (ev.element === 'electric') return { sfx: 'emp_zap', volume: ev.big ? 0.86 : 0.7 };
+      // Heavy mechanical brake_slam / bulldozer impact uses low-pitched wall_hit envelope (~0.62x)
+      if (ev.element === 'physical' && (ev.big || ev.radius > 48)) {
+        return {
+          sfx: 'wall_hit',
+          volume: ev.big ? 0.88 : 0.78,
+          rateBase: CAR_ENGINE_PITCH_RATE,
+          fadeOutMs: 380,
+        };
+      }
       return { sfx: 'fire_boom', volume: ev.big ? 0.94 : 0.74 };
 
     case 'chain_arc':
@@ -199,6 +251,7 @@ function clampUnit(value: number): number {
 export function selectThrottledSounds(
   events: readonly BattleEvent[],
   rng: () => number = Math.random,
+  context?: AudioEnvelopeContext,
 ): ThrottledSoundCommand[] {
   if (events.length === 0) return [];
   const counts: Partial<Record<SfxId, number>> = {};
@@ -206,7 +259,7 @@ export function selectThrottledSounds(
   const span = PITCH_JITTER_MAX - PITCH_JITTER_MIN;
 
   for (let i = 0; i < events.length; i++) {
-    const mapped = mapEventToSfx(events[i]);
+    const mapped = mapEventToSfx(events[i], context);
     if (!mapped) continue;
 
     const used = counts[mapped.sfx] ?? 0;
@@ -214,12 +267,22 @@ export function selectThrottledSounds(
     counts[mapped.sfx] = used + 1;
 
     const r = clampUnit(rng());
-    const rate = Number((PITCH_JITTER_MIN + r * span).toFixed(4));
+    const jitter = PITCH_JITTER_MIN + r * span;
+    const rawRate = mapped.exactRate
+      ? (mapped.rateBase ?? 1.0)
+      : mapped.rateBase !== undefined
+        ? mapped.rateBase * jitter
+        : jitter;
+    const rate = Number(rawRate.toFixed(4));
     // Slight volume attenuation for 2nd/3rd concurrent voice of the same SFX to avoid harsh stacking
     const stackAttenuation = used === 0 ? 1 : used === 1 ? 0.85 : 0.72;
     const volume = Number((mapped.volume * stackAttenuation).toFixed(3));
 
-    result.push({ sfx: mapped.sfx, rate, volume });
+    const cmd: ThrottledSoundCommand = { sfx: mapped.sfx, rate, volume };
+    if (mapped.fadeOutMs !== undefined) {
+      cmd.fadeOutMs = mapped.fadeOutMs;
+    }
+    result.push(cmd);
   }
 
   return result;
@@ -271,6 +334,8 @@ export class AudioManager {
   private paused = false;
   private muted = false;
   private unlocked = false;
+  private currentBeamFocusHeat: 0 | 1 | 2 | 3 = 0;
+  private activeBeamSoundId: number | null = null;
 
   constructor() {
     this.muted = readStoredMute();
@@ -305,14 +370,43 @@ export class AudioManager {
     }
   }
 
-  consumeEvents(events: readonly BattleEvent[]): void {
+  /**
+   * Smoothly modulates active beam_hum playback rate (0.94x -> 1.18x) by beam focusHeat stage (0..3).
+   */
+  updateBeamFocusHeat(heat: 0 | 1 | 2 | 3): void {
+    if (this.currentBeamFocusHeat === heat) return;
+    this.currentBeamFocusHeat = heat;
+    if (this.paused || this.muted || !hasBrowserAudio()) return;
+    if (this.activeBeamSoundId === null) return;
+
+    const beamHowl = this.sfxPool.get('beam_hum');
+    if (!beamHowl) return;
+    try {
+      if (beamHowl.playing(this.activeBeamSoundId)) {
+        beamHowl.rate(computeBeamFocusHeatRate(heat), this.activeBeamSoundId);
+      } else {
+        this.activeBeamSoundId = null;
+      }
+    } catch {
+      // Ignore rate modulation failures silently
+    }
+  }
+
+  getBeamFocusHeat(): 0 | 1 | 2 | 3 {
+    return this.currentBeamFocusHeat;
+  }
+
+  consumeEvents(events: readonly BattleEvent[], context?: AudioEnvelopeContext): void {
     if (this.paused || this.muted || events.length === 0) return;
     if (!hasBrowserAudio()) return;
 
-    const commands = selectThrottledSounds(events);
+    const resolvedContext: AudioEnvelopeContext = {
+      beamFocusHeat: context?.beamFocusHeat ?? this.currentBeamFocusHeat,
+    };
+    const commands = selectThrottledSounds(events, Math.random, resolvedContext);
     for (let i = 0; i < commands.length; i++) {
       const cmd = commands[i];
-      this.playSfx(cmd.sfx, cmd.volume, cmd.rate);
+      this.playSfx(cmd.sfx, cmd.volume, cmd.rate, cmd.fadeOutMs);
     }
   }
 
@@ -446,7 +540,7 @@ export class AudioManager {
     }
   }
 
-  private playSfx(id: SfxId, volume: number, rate: number): void {
+  private playSfx(id: SfxId, volume: number, rate: number, fadeOutMs?: number): void {
     const howl = this.getOrCreateSfx(id);
     if (!howl) return;
 
@@ -454,6 +548,12 @@ export class AudioManager {
       const soundId = howl.play();
       howl.volume(volume, soundId);
       howl.rate(rate, soundId);
+      if (id === 'beam_hum') {
+        this.activeBeamSoundId = soundId;
+      }
+      if (fadeOutMs !== undefined && fadeOutMs > 0 && typeof howl.fade === 'function') {
+        howl.fade(volume, 0.01, fadeOutMs, soundId);
+      }
       if (CLIMAX_DUCK_SFX.has(id)) {
         this.duckActiveBgm();
       }
