@@ -81,7 +81,7 @@ describe('M6-A static data integrity & v0.3.1 contract validation', () => {
     expect(COMBAT_ZONES.CAR_BOSS_TRIGGER_Y).toBe(380);
     expect(COMBAT_ZONES.CLOSE_RANGE_PX).toBe(320);
     expect(COMBAT_ZONES.CLOSE_RANGE_Y).toBe(450);
-    expect(COMBAT_ZONES.CAR_BASE_TRIGGER_Y).toBe(460);
+    expect(COMBAT_ZONES.CAR_BASE_TRIGGER_Y).toBe(430);
     expect(COMBAT_ZONES.LAVA_ORB_INTERCEPT_Y).toBe(480);
     expect(COMBAT_ZONES.LAVA_ORB_AUTO_INTERCEPT_Y).toBe(480);
     expect(COMBAT_ZONES.LAVA_ORB_CRITICAL_Y).toBe(540);
@@ -102,6 +102,7 @@ describe('M6-A static data integrity & v0.3.1 contract validation', () => {
     expect(ENTRANCE_STRIDE.vanguardMaxY).toBe(134);
 
     // Monotonic depth ordering from top HUD to turret
+    // Note: CAR_BASE_TRIGGER_Y (430, rolled back from 460 per 04 §4 idleRatio > 60%) sits between CAR_BOSS_TRIGGER_Y (380) and CLOSE_RANGE_Y (450)
     const orderedYs = [
       COMBAT_ZONES.HUD_SAFE_TOP_Y,
       COMBAT_ZONES.PROJECTILE_HIT_MIN_Y,
@@ -112,8 +113,8 @@ describe('M6-A static data integrity & v0.3.1 contract validation', () => {
       COMBAT_ZONES.GUN_BASE_TRIGGER_Y,
       COMBAT_ZONES.SPITTER_STOP_Y,
       COMBAT_ZONES.CAR_BOSS_TRIGGER_Y,
-      COMBAT_ZONES.CLOSE_RANGE_Y,
       COMBAT_ZONES.CAR_BASE_TRIGGER_Y,
+      COMBAT_ZONES.CLOSE_RANGE_Y,
       COMBAT_ZONES.LAVA_ORB_AUTO_INTERCEPT_Y,
       COMBAT_ZONES.LAVA_ORB_CRITICAL_Y,
       COMBAT_ZONES.DANGER_ZONE_TOP_Y,
@@ -148,11 +149,11 @@ describe('M6-A static data integrity & v0.3.1 contract validation', () => {
     expect(computeSkillTriggerY(220, 999, 110)).toBe(110);
     expect(computeSkillTriggerY(195, 110, 115)).toBe(115);
 
-    // Armored car trigger line: base 460 / boss 380 / bastion -40 / patrol -120/stack / floor 260
-    expect(computeCarTriggerY()).toBe(460);
+    // Armored car trigger line: base 430 (04 §4 rollback) / boss 380 / bastion -40 / patrol -120/stack / floor 260
+    expect(computeCarTriggerY()).toBe(430);
     expect(computeCarTriggerY({ isBoss: true })).toBe(380);
-    expect(computeCarTriggerY({ hasCoreBastion: true })).toBe(420);
-    expect(computeCarTriggerY({ patrolStacks: 1 })).toBe(340); // covers spitter@340
+    expect(computeCarTriggerY({ hasCoreBastion: true })).toBe(390);
+    expect(computeCarTriggerY({ patrolStacks: 1 })).toBe(310); // covers spitter@340
     expect(computeCarTriggerY({ patrolStacks: 2 })).toBe(260); // clamped at 260
     expect(computeCarTriggerY({ isBoss: true, patrolStacks: 1 })).toBe(260);
     expect(

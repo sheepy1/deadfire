@@ -414,13 +414,13 @@ describe('All 6 TargetModes, manual focus (+550 & breach safety) & lava_orb >= 5
         startingSkillId: 'armored_car',
         equippedCoreId: 'core_bastion',
         gunRangeBonusPct: 0.1, // 510 * 0.1 = 51 -> 260 - 51 = 209
-        skillTriggerExpandPx: 40, // car: 460 - 40(bastion) - 40(gem) = 380
+        skillTriggerExpandPx: 40, // car: 430 - 40(bastion) - 40(gem) = 350
       }),
     });
     engine.step();
     const snap = engine.getSnapshot();
     expect(snap.effectiveGunTriggerY).toBe(209);
-    expect(snap.effectiveCarTriggerY).toBe(380);
+    expect(snap.effectiveCarTriggerY).toBe(350);
 
     // Focus vanguard enemy at y in [120, 134] (< effectiveGunTriggerY = 209)
     const vanguard = snap.enemies[0];
@@ -719,5 +719,110 @@ describe('Three Spatial Physics Models: InstantKnockback, HeavyPlowing & Orbital
     // Plowed mob takes max 4 plow hits + exactly 1 brake_slam hit = 5 total hits (never 6 or 7)
     expect(mobPlowHits).toBe(4);
     expect(mobBrakeSlamHits).toBe(1);
+  });
+
+  it('prevents element-immune monsters (frost_brute, pyro_hulk, volt_stalker) from being frozen, burned, or shocked (eliminating frost_brute perma-freeze soft-lock)', () => {
+    const engine = createBattleEngine({
+      mode: 'campaign',
+      stageId: 13,
+      seed: 1313,
+      stats: makeStats({
+        atk: 100,
+        gunFireRateMult: 0.01,
+        maxWallHp: 50000,
+        startingSkillId: 'dry_ice',
+      }),
+    });
+
+    engine.step();
+    const internal = engine as unknown as {
+      enemies: Array<{
+        id: number;
+        kind: string;
+        x: number;
+        y: number;
+        hp: number;
+        maxHp: number;
+        speed: number;
+        resistances: Record<string, number>;
+        freezeRemaining: number;
+        burnRemaining: number;
+        shockRemaining: number;
+        frostStacks: number;
+        dead: boolean;
+      }>;
+      pendingSpawns: unknown[];
+      ownedSkills: Set<string>;
+      activeSkillOrder: string[];
+      ownedSynergies: Set<string>;
+      pickedCards: Record<string, number>;
+      skillCooldowns: Map<string, number>;
+      applyFreezeStatus: (enemy: unknown, dur: number) => void;
+      applyBurnStatus: (enemy: unknown, dur: number, dmgMult: number) => void;
+      applyShockStatus: (enemy: unknown, dur: number) => void;
+    };
+
+    expect(internal.enemies.length).toBeGreaterThanOrEqual(2);
+    internal.pendingSpawns.length = 0;
+
+    // Configure enemy 0 as ice-immune frost_brute right inside dry_ice + blizzard_vortex zone (y=340)
+    const frostBrute = internal.enemies[0];
+    frostBrute.kind = 'frost_brute';
+    frostBrute.x = 270;
+    frostBrute.y = 340;
+    frostBrute.hp = 50000;
+    frostBrute.maxHp = 50000;
+    frostBrute.speed = 22;
+    frostBrute.resistances = { ice: 0 };
+    frostBrute.freezeRemaining = 0;
+
+    // Configure enemy 1 as fire+electric-immune probe for direct burn/shock immunity verification
+    const elemProbe = internal.enemies[1];
+    elemProbe.kind = 'pyro_hulk';
+    elemProbe.x = 120;
+    elemProbe.y = 360;
+    elemProbe.hp = 50000;
+    elemProbe.maxHp = 50000;
+    elemProbe.resistances = { fire: 0, electric: 0 };
+    elemProbe.burnRemaining = 0;
+    elemProbe.shockRemaining = 0;
+    internal.enemies.length = 2;
+
+    // Direct status immunity checks
+    internal.applyFreezeStatus(frostBrute, 3.0);
+    expect(frostBrute.freezeRemaining).toBe(0);
+    internal.applyBurnStatus(elemProbe, 4.0, 1.0);
+    expect(elemProbe.burnRemaining).toBe(0);
+    internal.applyShockStatus(elemProbe, 4.0);
+    expect(elemProbe.shockRemaining).toBe(0);
+
+    // Live combat with dry_ice + cyclone + syn_blizzard_vortex: frost_brute must NEVER freeze and must keep advancing!
+    internal.ownedSkills.add('cyclone');
+    internal.activeSkillOrder.push('cyclone');
+    internal.ownedSynergies.add('syn_blizzard_vortex');
+    internal.pickedCards.dry_ice = 1;
+    internal.pickedCards.cyclone = 1;
+    internal.skillCooldowns.set('dry_ice', 0);
+    internal.skillCooldowns.set('cyclone', 0);
+
+    const startY = frostBrute.y;
+    let sawBlizzardOrIce = false;
+    for (let t = 0; t < 60 * 5; t++) {
+      engine.step();
+      const snap = engine.getSnapshot();
+      if (
+        snap.projectiles.some((p) => p.kind === 'dry_ice') ||
+        snap.hazards.some((h) => h.kind === 'blizzard_vortex')
+      ) {
+        sawBlizzardOrIce = true;
+      }
+      const fb = snap.enemies.find((e) => e.id === frostBrute.id);
+      expect(fb).toBeDefined();
+      expect(fb!.freezeRemaining).toBe(0);
+    }
+
+    expect(sawBlizzardOrIce).toBe(true);
+    // frost_brute kept moving down toward the wall instead of perma-freezing
+    expect(frostBrute.y).toBeGreaterThan(startY + 40);
   });
 });

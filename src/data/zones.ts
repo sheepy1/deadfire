@@ -59,11 +59,11 @@ export const COMBAT_ZONES = {
   CLOSE_RANGE_PX: 320,
   /** Close-range gem threshold Y coordinate */
   CLOSE_RANGE_Y: 450,
-  /** Z4 armored car base ground alert line (310 px from wall) */
-  CAR_BASE_TRIGGER_Y: 460,
+  /** Z4 armored car base ground alert line (340 px from wall; rolled back 460->430 per 04 §4 idleRatio > 60%) */
+  CAR_BASE_TRIGGER_Y: 430,
   /** car_patrol trigger relaxation per stack (+120 px -> 1 stack covers spitter@340) */
   CAR_PATROL_BONUS_PX: 120,
-  /** core_bastion passive armored car alert line bonus (+40 px -> 420) */
+  /** core_bastion passive armored car alert line bonus (+40 px -> 390) */
   CORE_BASTION_TRIGGER_BONUS_PX: 40,
   /** Stage 20 lava_orb auto top-priority intercept line (alias for 01 §2.1) */
   LAVA_ORB_INTERCEPT_Y: 480,
@@ -160,8 +160,8 @@ export interface CarTriggerOptions {
 }
 
 /**
- * Armored car effective alert trigger Y coordinate (01 §3.2 / 02 §3.6).
- * - Base ground: 460; Base Boss: 380
+ * Armored car effective alert trigger Y coordinate (01 §3.2 / 02 §3.6 / 04 §4).
+ * - Base ground: 430; Base Boss: 380
  * - car_patrol: +120 per stack; core_bastion: +40; boots gem: <= 110
  * - Hard floor: CAR_MIN_TRIGGER_Y = 260
  */
