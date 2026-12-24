@@ -125,12 +125,12 @@ describe('Whole-repo review regression suite (P0/P1/P2 fixes)', () => {
       stats: { ...base, atk: 5, gunStartVolley: 1 }, // low ATK so target survives first bullet to receive second bullet too
     });
 
-    // Step until the first enemy enters long-range viewport and first 2-bullet volley fires
+    // Step until the first enemy enters Z3 gun trigger zone (y >= 260) and first 2-bullet volley fires
     let firedVolley = false;
     let firstEnemyId = -1;
     let hitsOnFirstEnemy = 0;
 
-    for (let t = 0; t < 180; t++) {
+    for (let t = 0; t < 360; t++) {
       const evs = engine.step();
       const snap = engine.getSnapshot();
       if (!firedVolley && snap.projectiles.length >= 2) {
@@ -141,7 +141,11 @@ describe('Whole-repo review regression suite (P0/P1/P2 fixes)', () => {
           expect(bullets[0].angle).toBeCloseTo(bullets[1].angle, 6);
           const sep = Math.hypot(bullets[0].x - bullets[1].x, bullets[0].y - bullets[1].y);
           expect(sep).toBeCloseTo(14, 1);
-          firstEnemyId = snap.enemies[0]?.id ?? -1;
+          // Pick the closest-wall enemy in gun range (the actual volley target)
+          const inRange = snap.enemies
+            .filter((e) => e.y >= snap.effectiveGunTriggerY)
+            .sort((a, b) => b.y - a.y);
+          firstEnemyId = inRange[0]?.id ?? snap.enemies[0]?.id ?? -1;
         }
       }
       if (firstEnemyId !== -1) {
@@ -156,27 +160,39 @@ describe('Whole-repo review regression suite (P0/P1/P2 fixes)', () => {
 
     expect(firedVolley).toBe(true);
     expect(firstEnemyId).toBeGreaterThan(0);
-    // Previously ±3 deg fan missed both bullets at long range (0 hits); parallel volley lands both!
+    // Parallel volley lands both bullets cleanly once target crosses y >= 260
     expect(hitsOnFirstEnemy).toBeGreaterThanOrEqual(2);
   });
 
-  it('Armored car: moves straight upward with strictly constant X and zero lateral drift', () => {
+  it('Armored car: waits in standby until y >= 460, then plows straight upward with constant X, brakes at y=180, and retreats', () => {
     const base: CombatStats = deriveCombatStats(createInitialProfile(1700000000000, '2026-12-24'));
     const engine = createBattleEngine({
       mode: 'campaign',
       stageId: 1,
       seed: 202,
-      stats: { ...base, startingSkillId: 'armored_car' },
+      // Low gun ATK so vanguard ground zombies cross the y >= 460 armored car alert line
+      stats: { ...base, atk: 5, startingSkillId: 'armored_car' },
     });
 
+    let sawStandby = false;
     let trackedCarId = -1;
     let initialX = 0;
-    let prevY = Infinity;
-    let samples = 0;
+    let prevPlowY = Infinity;
+    let plowSamples = 0;
+    let sawBrakeSlam = false;
+    let sawRetreat = false;
 
-    for (let t = 0; t < 240; t++) {
+    for (let t = 0; t < 60 * 25; t++) {
       engine.step();
       const snap = engine.getSnapshot();
+      if (snap.phase === 'picking_skill') {
+        engine.dispatch({ type: 'pick_card', cardId: snap.offers[0].cardId });
+        continue;
+      }
+      const carState = snap.activeSkills.find((s) => s.skillId === 'armored_car');
+      if (trackedCarId === -1 && carState?.standby) {
+        sawStandby = true;
+      }
       const car = snap.hazards.find((h) => h.kind === 'armored_car');
       if (car) {
         if (trackedCarId === -1) {
@@ -185,17 +201,28 @@ describe('Whole-repo review regression suite (P0/P1/P2 fixes)', () => {
         }
         if (car.id === trackedCarId) {
           expect(car.x).toBe(initialX);
-          expect(car.y).toBeLessThan(prevY);
           expect(car.angle).toBeCloseTo(-Math.PI / 2, 6);
-          prevY = car.y;
-          samples += 1;
+          if (car.vehiclePhase === 'plowing') {
+            expect(car.y).toBeLessThan(prevPlowY);
+            prevPlowY = car.y;
+            plowSamples += 1;
+          } else if (car.vehiclePhase === 'brake_slam') {
+            sawBrakeSlam = true;
+            expect(car.y).toBeGreaterThanOrEqual(180);
+          } else if (car.vehiclePhase === 'retreat') {
+            sawRetreat = true;
+          }
         }
       } else if (trackedCarId !== -1) {
         break;
       }
     }
 
+    expect(sawStandby).toBe(true);
     expect(trackedCarId).toBeGreaterThan(0);
-    expect(samples).toBeGreaterThanOrEqual(30);
+    // Heavy plowing at <= 190 px/s takes >= 3.0s (~180 frames), far slower than old 380 px/s rocket
+    expect(plowSamples).toBeGreaterThanOrEqual(120);
+    expect(sawBrakeSlam).toBe(true);
+    expect(sawRetreat).toBe(true);
   });
 });

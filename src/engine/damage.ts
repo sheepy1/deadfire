@@ -23,6 +23,8 @@ export interface DamageContext {
   isShocked: boolean;
   empShockStacks?: number;
   hasShatterVuln: boolean;
+  /** +20% wind-pressure vulnerability from cyclone_branch_vortex (included in 2.5x M_vuln cap) */
+  hasVortexVuln?: boolean;
   // Wall & attacker state
   wallHp: number;
   maxWallHp: number;
@@ -82,6 +84,14 @@ export function computeGunMult(
     BASE_STATS.GUN_MIN_MULT,
     1 + 0.45 * gunDmgStacks - 0.1 * (gunVolleyStacks + gunBurstStacks),
   );
+}
+
+/**
+ * Unified skill rank multiplier (02 §3 / CV4):
+ * rankDamageMult = 1 + 0.16 * (skillRank - 1), where skillRank >= 1.
+ */
+export function computeSkillRankMult(skillRank: number): number {
+  return 1 + BASE_STATS.SKILL_RANK_DAMAGE_STEP * Math.max(0, skillRank - 1);
 }
 
 /**
@@ -171,6 +181,9 @@ export function resolveDamage(ctx: DamageContext): DamageResult {
   }
   if (ctx.hasShatterVuln) {
     vulnBonus += 0.25;
+  }
+  if (ctx.hasVortexVuln) {
+    vulnBonus += 0.2;
   }
   const vulnMult = Math.min(BASE_STATS.MAX_VULN_MULT, 1 + vulnBonus);
 

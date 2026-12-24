@@ -2,7 +2,9 @@ import {
   ACTIVE_SKILL_MAP,
   ACTIVE_SKILLS,
   BASE_STATS,
-  DRAW_WEIGHTS,
+  COMBAT_ZONES,
+  CORE_MAP,
+  DRAW_WEIGHTS_V2,
   ELEMENTAL_SKILL_IDS,
   FALLBACK_CARDS,
   GUN_UPGRADE_MAP,
@@ -12,7 +14,10 @@ import {
   SYNERGIES,
   type ActiveSkillId,
   type CardId,
+  type CoreId,
   type GunUpgradeId,
+  type SkillBranchExclusiveGroup,
+  type SkillUpgradeDef,
   type SkillUpgradeId,
   type SynergyDef,
   type SynergyId,
@@ -20,13 +25,25 @@ import {
 import { nextFloat, type RngState } from './rng';
 import type { SkillOffer } from './types';
 
-interface WeightedCandidate {
+export interface WeightedCandidate {
   offer: SkillOffer;
   weight: number;
 }
 
+export interface OfferPoolOptions {
+  /** Equipped core for 1.45x affinity weight on matching skill's T2/T3 cards */
+  equippedCoreId?: CoreId | null;
+  /** Current effective gun trigger Y; if <= 110 (GLOBAL_MIN_TRIGGER_Y), gun_range is removed from pool */
+  effectiveGunTriggerY?: number;
+}
+
+export interface DrawOffersOptions extends OfferPoolOptions {
+  /** True offer level = engine.level - engine.pendingLevelUps + 1 (activates LV4/LV8 milestone guarantee) */
+  offerLevel?: number;
+}
+
 /**
- * skillRank(skillId) = 1 (unlocked) + sum(picked stacks of its 4 sub-upgrades), or 0 if not unlocked.
+ * skillRank(skillId) = 1 (T1 unlocked) + sum(picked stacks of its T2/T3 upgrades), or 0 if not unlocked.
  */
 export function getSkillRank(
   skillId: ActiveSkillId,
@@ -50,6 +67,51 @@ export function hasOwnedGunElementSynergy(ownedSynergies: ReadonlySet<SynergyId>
     ownedSynergies.has('syn_frost_rifle') ||
     ownedSynergies.has('syn_volt_rifle')
   );
+}
+
+/**
+ * Returns true if any card in the given T3 exclusiveGroup has already been picked.
+ */
+export function isExclusiveBranchLocked(
+  group: SkillBranchExclusiveGroup,
+  pickedCards: Readonly<Record<string, number>>,
+): boolean {
+  for (let i = 0; i < SKILL_UPGRADES.length; i++) {
+    const u = SKILL_UPGRADES[i];
+    if (u.exclusiveGroup === group && (pickedCards[u.id] ?? 0) >= 1) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function findExclusiveSiblingLabel(upgrade: SkillUpgradeDef): string | undefined {
+  if (!upgrade.exclusiveGroup) return undefined;
+  for (let i = 0; i < SKILL_UPGRADES.length; i++) {
+    const other = SKILL_UPGRADES[i];
+    if (other.exclusiveGroup === upgrade.exclusiveGroup && other.id !== upgrade.id) {
+      return other.name;
+    }
+  }
+  return undefined;
+}
+
+function findUnlocksBranchLabel(
+  upgrade: SkillUpgradeDef,
+  pickedCards: Readonly<Record<string, number>>,
+): string | undefined {
+  if (upgrade.tier !== 2) return undefined;
+  for (let i = 0; i < SKILL_UPGRADES.length; i++) {
+    const t3 = SKILL_UPGRADES[i];
+    if (t3.tier === 3 && t3.prereqUpgradeId === upgrade.id) {
+      if ((pickedCards[t3.id] ?? 0) >= 1) return undefined;
+      if (t3.exclusiveGroup && isExclusiveBranchLocked(t3.exclusiveGroup, pickedCards)) {
+        return undefined;
+      }
+      return t3.name;
+    }
+  }
+  return undefined;
 }
 
 export function isSynergyEligible(
@@ -99,16 +161,23 @@ export function buildCandidatePool(
   ownedSkills: ReadonlySet<ActiveSkillId>,
   ownedSynergies: ReadonlySet<SynergyId>,
   pickedCards: Readonly<Record<string, number>>,
+  options?: OfferPoolOptions,
 ): WeightedCandidate[] {
   const pool: WeightedCandidate[] = [];
+  const coreDef = options?.equippedCoreId ? CORE_MAP[options.equippedCoreId] : undefined;
+  const affinitySkillId = coreDef?.startingSkillId ?? null;
+  const affinityMult = coreDef?.affinityWeightMult ?? DRAW_WEIGHTS_V2.coreAffinityMult;
+  const gunRangeAtCap =
+    options?.effectiveGunTriggerY !== undefined &&
+    options.effectiveGunTriggerY <= COMBAT_ZONES.GLOBAL_MIN_TRIGGER_Y;
 
-  // 1. Unlocked slots < 4 => offer unowned active skills
+  // 1. Unlocked slots < 4 => offer unowned T1 active skills
   if (ownedSkills.size < BASE_STATS.MAX_ACTIVE_SKILL_SLOTS) {
     for (let i = 0; i < ACTIVE_SKILLS.length; i++) {
       const s = ACTIVE_SKILLS[i];
       if (ownedSkills.has(s.id)) continue;
       pool.push({
-        weight: DRAW_WEIGHTS.newActiveSkill,
+        weight: DRAW_WEIGHTS_V2.newActiveSkill,
         offer: {
           cardId: s.id,
           kind: 'active_skill',
@@ -118,20 +187,46 @@ export function buildCandidatePool(
           element: s.element,
           currentStacks: 0,
           maxStacks: 1,
+          tier: 1,
         },
       });
     }
   }
 
-  // 2. Sub-upgrades for owned active skills
+  // 2. T2 & T3 skill upgrades for owned active skills (respecting prereqUpgradeId & exclusiveGroup)
   for (let i = 0; i < SKILL_UPGRADES.length; i++) {
     const u = SKILL_UPGRADES[i];
     if (!ownedSkills.has(u.skillId)) continue;
     const stacks = pickedCards[u.id] ?? 0;
     if (stacks >= u.maxStacks) continue;
+
+    // Enforce T2 -> T3 prerequisite
+    if (u.prereqUpgradeId && (pickedCards[u.prereqUpgradeId] ?? 0) < 1) {
+      continue;
+    }
+
+    // Enforce T3 mutual exclusion group
+    if (u.exclusiveGroup && isExclusiveBranchLocked(u.exclusiveGroup, pickedCards)) {
+      continue;
+    }
+
+    let weight =
+      u.tier === 3
+        ? DRAW_WEIGHTS_V2.t3BranchCapstone
+        : stacks === 0
+          ? DRAW_WEIGHTS_V2.t2FirstStack
+          : DRAW_WEIGHTS_V2.t2UpgradeStack;
+
+    if (affinitySkillId === u.skillId) {
+      weight *= affinityMult;
+    }
+
     const parent = ACTIVE_SKILL_MAP[u.skillId];
+    const exclusiveWithLabel = u.tier === 3 ? findExclusiveSiblingLabel(u) : undefined;
+    const unlocksBranchLabel = u.tier === 2 ? findUnlocksBranchLabel(u, pickedCards) : undefined;
+
     pool.push({
-      weight: DRAW_WEIGHTS.skillUpgrade,
+      weight,
       offer: {
         cardId: u.id,
         kind: 'skill_upgrade',
@@ -142,17 +237,21 @@ export function buildCandidatePool(
         currentStacks: stacks,
         maxStacks: u.maxStacks,
         parentSkillId: u.skillId,
+        tier: u.tier,
+        ...(exclusiveWithLabel ? { exclusiveWithLabel } : {}),
+        ...(unlocksBranchLabel ? { unlocksBranchLabel } : {}),
       },
     });
   }
 
-  // 3. Gun upgrades (always available if below maxStacks)
+  // 3. Gun upgrades (remove gun_range once effectiveGunTriggerY hits cap <= 110 or stacks >= 2)
   for (let i = 0; i < GUN_UPGRADES.length; i++) {
     const g = GUN_UPGRADES[i];
     const stacks = pickedCards[g.id] ?? 0;
     if (stacks >= g.maxStacks) continue;
+    if (g.id === 'gun_range' && (stacks >= 2 || gunRangeAtCap)) continue;
     pool.push({
-      weight: g.rarity === 'blue' ? DRAW_WEIGHTS.gunBlue : DRAW_WEIGHTS.gunPurple,
+      weight: g.rarity === 'blue' ? DRAW_WEIGHTS_V2.gunBlue : DRAW_WEIGHTS_V2.gunPurple,
       offer: {
         cardId: g.id,
         kind: 'gun_upgrade',
@@ -171,7 +270,7 @@ export function buildCandidatePool(
     const syn = SYNERGIES[i];
     if (!isSynergyEligible(syn, ownedSkills, ownedSynergies, pickedCards)) continue;
     pool.push({
-      weight: DRAW_WEIGHTS.synergy,
+      weight: DRAW_WEIGHTS_V2.synergy,
       offer: {
         cardId: syn.id,
         kind: 'synergy',
@@ -191,10 +290,34 @@ export function buildCandidatePool(
   return pool;
 }
 
+function sampleWeightedIndex(candidates: readonly WeightedCandidate[], rng: RngState): {
+  index: number;
+  rng: RngState;
+} {
+  let totalWeight = 0;
+  for (let i = 0; i < candidates.length; i++) {
+    totalWeight += candidates[i].weight;
+  }
+  const r = nextFloat(rng);
+  let pickTarget = r.value * totalWeight;
+  let pickedIdx = candidates.length - 1;
+  for (let i = 0; i < candidates.length; i++) {
+    pickTarget -= candidates[i].weight;
+    if (pickTarget <= 0) {
+      pickedIdx = i;
+      break;
+    }
+  }
+  return { index: pickedIdx, rng: r.next };
+}
+
 /**
  * Draws 3 distinct offers using deterministic weighted sampling without replacement.
- * - If `excludeIds` is provided (reroll) and pool.length >= 6, excludes those cards first.
- * - If fewer than 3 regular cards exist, pads with endless fallback cards so picking never deadlocks.
+ * - Strict exclude-before-guarantee: filters excludeIds FIRST (when fullPool.length >= 6) so
+ *   rerolls maintain strict zero-intersection with the previous hand.
+ * - LV4 / LV8 milestone guarantee (03 §4.1): when offerLevel === 4 || offerLevel === 8 and
+ *   ownedSkills.size >= 1, slot 1 prefers T3 -> T2 -> regular fallback inside workingPool.
+ * - Pads with endless fallback cards if regular pool has < 3 cards so picking never deadlocks.
  */
 export function drawSkillOffers(
   rng: RngState,
@@ -202,15 +325,15 @@ export function drawSkillOffers(
   ownedSynergies: ReadonlySet<SynergyId>,
   pickedCards: Readonly<Record<string, number>>,
   excludeIds?: ReadonlySet<CardId>,
+  options?: DrawOffersOptions,
 ): { offers: SkillOffer[]; rng: RngState } {
-  const fullPool = buildCandidatePool(ownedSkills, ownedSynergies, pickedCards);
+  const fullPool = buildCandidatePool(ownedSkills, ownedSynergies, pickedCards, options);
 
-  let workingPool = fullPool;
+  // Strict exclude FIRST before milestone guarantee
+  let workingPool: WeightedCandidate[];
   if (excludeIds && excludeIds.size > 0 && fullPool.length >= 6) {
     const filtered = fullPool.filter((c) => !excludeIds.has(c.offer.cardId));
-    if (filtered.length >= 3) {
-      workingPool = filtered;
-    }
+    workingPool = filtered.length >= 3 ? filtered : [...fullPool];
   } else {
     workingPool = [...fullPool];
   }
@@ -218,24 +341,35 @@ export function drawSkillOffers(
   const offers: SkillOffer[] = [];
   let curRng = rng;
 
-  while (offers.length < 3 && workingPool.length > 0) {
-    let totalWeight = 0;
-    for (let i = 0; i < workingPool.length; i++) {
-      totalWeight += workingPool[i].weight;
+  // LV4 / LV8 milestone guarantee (slot 1 from workingPool: T3 -> T2 -> fallback)
+  const offerLevel = options?.offerLevel;
+  const isMilestoneLevel = offerLevel === 4 || offerLevel === 8;
+  if (isMilestoneLevel && ownedSkills.size >= 1 && workingPool.length > 0) {
+    let guaranteedSubset = workingPool.filter(
+      (c) => c.offer.kind === 'skill_upgrade' && c.offer.tier === 3,
+    );
+    if (guaranteedSubset.length === 0) {
+      guaranteedSubset = workingPool.filter(
+        (c) => c.offer.kind === 'skill_upgrade' && c.offer.tier === 2,
+      );
     }
-    const r = nextFloat(curRng);
-    curRng = r.next;
-    let pickTarget = r.value * totalWeight;
-    let pickedIdx = workingPool.length - 1;
-    for (let i = 0; i < workingPool.length; i++) {
-      pickTarget -= workingPool[i].weight;
-      if (pickTarget <= 0) {
-        pickedIdx = i;
-        break;
+    if (guaranteedSubset.length > 0) {
+      const picked = sampleWeightedIndex(guaranteedSubset, curRng);
+      curRng = picked.rng;
+      const chosen = guaranteedSubset[picked.index];
+      offers.push(chosen.offer);
+      const removeIdx = workingPool.indexOf(chosen);
+      if (removeIdx !== -1) {
+        workingPool.splice(removeIdx, 1);
       }
     }
-    offers.push(workingPool[pickedIdx].offer);
-    workingPool.splice(pickedIdx, 1);
+  }
+
+  while (offers.length < 3 && workingPool.length > 0) {
+    const picked = sampleWeightedIndex(workingPool, curRng);
+    curRng = picked.rng;
+    offers.push(workingPool[picked.index].offer);
+    workingPool.splice(picked.index, 1);
   }
 
   // Pad with endless fallback cards if regular pool is exhausted (< 3 cards)

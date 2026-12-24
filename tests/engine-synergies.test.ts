@@ -202,7 +202,8 @@ describe('All 24 synergies, exclusivity & endless fallback cards', () => {
       stageId: 6, // introduces bat_mutant
       seed: 606,
       stats: makeStats({
-        atk: 180,
+        atk: 40,
+        gunFireRateMult: 0.4,
         maxWallHp: 6000,
         startingSkillId: 'armored_car',
         equippedCoreId: 'core_bastion',
@@ -227,5 +228,68 @@ describe('All 24 synergies, exclusivity & endless fallback cards', () => {
 
     expect(carHitsOnFlying).toHaveLength(0);
     expect(engine.getSummary().damageBySource.armored_car ?? 0).toBeGreaterThan(0);
+  });
+
+  it('syn_elemental_chaos tracks all 5 elements including wind (inVortex) and energy (beamHitRecent)', () => {
+    const engine = createBattleEngine({
+      mode: 'endless',
+      stageId: 1,
+      seed: 5555,
+      stats: makeStats({
+        atk: 120,
+        maxWallHp: 20000,
+        expBonus: 18,
+        cdr: 0.4,
+        startingSkillId: 'cyclone',
+      }),
+    });
+
+    // Steer picks strictly into cyclone + beam_ray (wind + energy ONLY — zero fire/ice/electric!) to unlock syn_elemental_chaos
+    const targetBuild = new Set([
+      'syn_elemental_chaos',
+      'beam_ray',
+      'cyclone_size',
+      'cyclone_dur',
+      'cyclone_extra',
+      'beam_dur',
+      'beam_width',
+      'beam_extra',
+    ]);
+    let chaosTriggered = false;
+    let chaosDmgObserved = false;
+
+    for (let t = 0; t < 60 * 120; t++) {
+      const evs = engine.step();
+      for (const ev of evs) {
+        if (ev.type === 'enemy_hit' && ev.source === 'syn_elemental_chaos') {
+          chaosDmgObserved = true;
+        }
+      }
+      const snap = engine.getSnapshot();
+      if (snap.phase === 'defeat') break;
+      if (snap.phase === 'picking_skill') {
+        const synCard = snap.offers.find((o) => o.cardId === 'syn_elemental_chaos');
+        const buildCard = snap.offers.find((o) => targetBuild.has(o.cardId));
+        const safeNonElem = snap.offers.find(
+          (o) =>
+            o.cardId !== 'thermobaric' &&
+            o.cardId !== 'dry_ice' &&
+            o.cardId !== 'emp_strike' &&
+            o.cardId !== 'syn_spread_fire' &&
+            o.cardId !== 'syn_frost_rifle' &&
+            o.cardId !== 'syn_volt_rifle',
+        );
+        const pick = synCard ?? buildCard ?? safeNonElem ?? snap.offers[0];
+        const pickEvs = engine.dispatch({ type: 'pick_card', cardId: pick.cardId });
+        if (pickEvs.some((e) => e.type === 'synergy_unlocked' && e.synergyId === 'syn_elemental_chaos')) {
+          chaosTriggered = true;
+        }
+      }
+      if (chaosTriggered && chaosDmgObserved) break;
+    }
+
+    expect(chaosTriggered).toBe(true);
+    expect(chaosDmgObserved).toBe(true);
+    expect(engine.getSummary().damageBySource.syn_elemental_chaos ?? 0).toBeGreaterThan(0);
   });
 });
