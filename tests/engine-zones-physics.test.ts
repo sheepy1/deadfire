@@ -210,7 +210,7 @@ describe('Combat zones, hard y < 100 no-fire guardrail, ENTRANCE_STRIDE & Wave 1
         continue;
       }
       for (const ev of evs) {
-        if (ev.type === 'enemy_hit' && !ev.teleport && ev.y < COMBAT_ZONES.PROJECTILE_HIT_MIN_Y) {
+        if (ev.type === 'enemy_hit' && ev.y < COMBAT_ZONES.PROJECTILE_HIT_MIN_Y) {
           illegalHits.push({ y: ev.y, source: ev.source });
         }
       }
@@ -599,5 +599,125 @@ describe('Three Spatial Physics Models: InstantKnockback, HeavyPlowing & Orbital
     }
 
     expect(cycloneSawMovement).toBe(true);
+  });
+
+  it('deduplicates brake_slam per convoyId across overlapping car_fleet + car_branch_dozer + syn_doomsday_convoy while preserving max 4 plow hits (01 §4.2)', () => {
+    const engine = createBattleEngine({
+      mode: 'campaign',
+      stageId: 4,
+      seed: 901,
+      stats: makeStats({
+        atk: 10,
+        gunFireRateMult: 0.01,
+        maxWallHp: 50000,
+        startingSkillId: 'armored_car',
+      }),
+    });
+
+    // Spawn initial vanguard enemies, then configure a deterministic 3-vehicle convoy (2 dozer cars + 1 doomsday tank)
+    engine.step();
+    const internal = engine as unknown as {
+      enemies: Array<{
+        id: number;
+        x: number;
+        y: number;
+        radius: number;
+        hp: number;
+        maxHp: number;
+        speed: number;
+        flying: boolean;
+        isBoss: boolean;
+        isElite: boolean;
+        dead: boolean;
+      }>;
+      pendingSpawns: unknown[];
+      pickedCards: Record<string, number>;
+      ownedSynergies: Set<string>;
+      skillCooldowns: Map<string, number>;
+    };
+
+    expect(internal.enemies.length).toBeGreaterThanOrEqual(2);
+    internal.pendingSpawns.length = 0;
+    internal.pickedCards.car_fleet = 1;
+    internal.pickedCards.car_branch_dozer = 1;
+    internal.ownedSynergies.add('syn_doomsday_convoy');
+
+    // Enemy 0: ground zombie at y=650 — gets plowed all the way to y=180 (hitting 4 plow cap) + overlapping brake_slam
+    const plowedMob = internal.enemies[0];
+    plowedMob.x = 270;
+    plowedMob.y = 650;
+    plowedMob.radius = 16;
+    plowedMob.hp = 100000;
+    plowedMob.maxHp = 100000;
+    plowedMob.speed = 0;
+    plowedMob.flying = false;
+    plowedMob.isBoss = false;
+    plowedMob.isElite = false;
+
+    // Enemy 1: stationary Boss at (270, 108) — outside plow bumper (y_edge >= 120) yet strictly inside ALL 3 overlapping brake_slam circles!
+    const slamBoss = internal.enemies[1];
+    slamBoss.x = 270;
+    slamBoss.y = 108;
+    slamBoss.radius = 12;
+    slamBoss.hp = 100000;
+    slamBoss.maxHp = 100000;
+    slamBoss.speed = 0;
+    slamBoss.flying = false;
+    slamBoss.isBoss = true;
+    slamBoss.isElite = true;
+
+    // Remove any extra enemies if present and make armored_car ready immediately
+    internal.enemies.length = 2;
+    internal.skillCooldowns.set('armored_car', 0);
+
+    let maxVehiclesConcurrent = 0;
+    let brakeSlamExplosions = 0;
+    let mobPlowHits = 0;
+    let mobBrakeSlamHits = 0;
+    let bossHits = 0;
+    let convoyActive = false;
+
+    for (let t = 0; t < 60 * 10; t++) {
+      const evs = engine.step();
+      const snap = engine.getSnapshot();
+      const vehicles = snap.hazards.filter(
+        (h) => h.kind === 'armored_car' || h.kind === 'doomsday_tank',
+      );
+      if (vehicles.length > 0) convoyActive = true;
+      if (vehicles.length > maxVehiclesConcurrent) maxVehiclesConcurrent = vehicles.length;
+
+      const physicalBoomThisTick = evs.filter(
+        (ev) => ev.type === 'explosion' && ev.element === 'physical',
+      ).length;
+      brakeSlamExplosions += physicalBoomThisTick;
+
+      for (const ev of evs) {
+        if (
+          ev.type === 'enemy_hit' &&
+          (ev.source === 'armored_car' || ev.source === 'syn_doomsday_convoy')
+        ) {
+          if (ev.enemyId === slamBoss.id) {
+            bossHits += 1;
+          } else if (ev.enemyId === plowedMob.id) {
+            if (physicalBoomThisTick > 0) mobBrakeSlamHits += 1;
+            else mobPlowHits += 1;
+          }
+        }
+      }
+
+      // Stop right after the first convoy fully retreats (before a second convoy spawns)
+      if (convoyActive && vehicles.length === 0) break;
+    }
+
+    // All 3 vehicles (2 dozer cars + 1 doomsday tank) launched together and fired 3 overlapping brake_slam shockwaves
+    expect(maxVehiclesConcurrent).toBe(3);
+    expect(brakeSlamExplosions).toBe(3);
+
+    // Boss inside all 3 overlapping brake_slam shockwaves takes EXACTLY 1 brake_slam hit for the convoy
+    expect(bossHits).toBe(1);
+
+    // Plowed mob takes max 4 plow hits + exactly 1 brake_slam hit = 5 total hits (never 6 or 7)
+    expect(mobPlowHits).toBe(4);
+    expect(mobBrakeSlamHits).toBe(1);
   });
 });

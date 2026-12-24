@@ -263,6 +263,7 @@ interface HazardInternal {
   beamPhase?: 'acquiring' | 'tracking' | 'end_burst';
   phaseTimer?: number;
   targetEnemyId?: number;
+  isReacquiring?: boolean;
   baseAngle?: number;
   sweepDir?: 1 | -1;
   isSweeping?: boolean;
@@ -362,9 +363,12 @@ function normalizeAngleDelta(delta: number): number {
   return d;
 }
 
+const CONVOY_PLOW_COUNT_MASK = 0x0f;
+const CONVOY_BRAKE_SLAM_BIT = 0x10;
+
 function getEnemyConvoyHits(e: EnemyInternal, convoyId: number): number {
   for (let k = 0; k < 4; k++) {
-    if (e.plowConvoyIds[k] === convoyId) return e.plowConvoyHits[k];
+    if (e.plowConvoyIds[k] === convoyId) return e.plowConvoyHits[k] & CONVOY_PLOW_COUNT_MASK;
   }
   return 0;
 }
@@ -372,8 +376,10 @@ function getEnemyConvoyHits(e: EnemyInternal, convoyId: number): number {
 function incrementEnemyConvoyHits(e: EnemyInternal, convoyId: number): number {
   for (let k = 0; k < 4; k++) {
     if (e.plowConvoyIds[k] === convoyId) {
-      e.plowConvoyHits[k] += 1;
-      return e.plowConvoyHits[k];
+      const cur = e.plowConvoyHits[k];
+      const count = Math.min(CONVOY_PLOW_COUNT_MASK, (cur & CONVOY_PLOW_COUNT_MASK) + 1);
+      e.plowConvoyHits[k] = (cur & ~CONVOY_PLOW_COUNT_MASK) | count;
+      return count;
     }
   }
   const slot = e.plowConvoyCursor & 3;
@@ -381,6 +387,21 @@ function incrementEnemyConvoyHits(e: EnemyInternal, convoyId: number): number {
   e.plowConvoyHits[slot] = 1;
   e.plowConvoyCursor = (slot + 1) & 3;
   return 1;
+}
+
+function tryClaimEnemyConvoyBrakeSlam(e: EnemyInternal, convoyId: number): boolean {
+  for (let k = 0; k < 4; k++) {
+    if (e.plowConvoyIds[k] === convoyId) {
+      if ((e.plowConvoyHits[k] & CONVOY_BRAKE_SLAM_BIT) !== 0) return false;
+      e.plowConvoyHits[k] |= CONVOY_BRAKE_SLAM_BIT;
+      return true;
+    }
+  }
+  const slot = e.plowConvoyCursor & 3;
+  e.plowConvoyIds[slot] = convoyId;
+  e.plowConvoyHits[slot] = CONVOY_BRAKE_SLAM_BIT;
+  e.plowConvoyCursor = (slot + 1) & 3;
+  return true;
 }
 
 class DeterministicBattleEngine implements BattleEngine {
@@ -1336,6 +1357,10 @@ class DeterministicBattleEngine implements BattleEngine {
       this.applySlowStatus(enemy, opts.applySlow.duration, opts.applySlow.factor);
     }
 
+    // Capture pre-teleport/knockback impact coordinates for enemy_hit event
+    const impactX = enemy.x;
+    const impactY = enemy.y;
+
     // Teleport proc (only if enemy survives)
     let didTeleport = false;
     if (res.teleported && enemy.hp > 0) {
@@ -1358,8 +1383,8 @@ class DeterministicBattleEngine implements BattleEngine {
     this.events.push({
       type: 'enemy_hit',
       enemyId: enemy.id,
-      x: enemy.x,
-      y: enemy.y,
+      x: impactX,
+      y: impactY,
       amount: finalDmg,
       element: opts.element,
       crit: res.isCrit,
@@ -2267,6 +2292,7 @@ class DeterministicBattleEngine implements BattleEngine {
           hitIds: new Set<number>(),
           isSubBeam: isSub,
           targetEnemyId: beamTarget.id,
+          isReacquiring: false,
           hasFocusBranch: hasFocusBranch && !isSub,
           focusEnemyId: beamTarget.id,
           focusElapsedSec: 0,
@@ -3033,6 +3059,7 @@ class DeterministicBattleEngine implements BattleEngine {
   }
 
   private transitionDryIceToHover(p: ProjectileInternal): void {
+    p.y = Math.max(DRY_ICE_TURNAROUND_MIN_Y, p.y);
     p.boomerangState = 'hover';
     p.boomerangHoverTimer = DRY_ICE_BOOMERANG_HOVER_SEC;
     p.boomerangHover = true;
@@ -3632,25 +3659,41 @@ class DeterministicBattleEngine implements BattleEngine {
     let fired = 0;
 
     // Prioritize closest enemies (including air & lava_orb!) within 165px with y >= 100
-    let firstId = -1;
+    let firstTarget: EnemyInternal | null = null;
     for (let s = 0; s < 2; s++) {
       let best: EnemyInternal | null = null;
-      let bestD2 = 165 * 165;
+      let bestD2 = Infinity;
+      const excludeId = s === 1 && firstTarget ? firstTarget.id : -1;
       this.grid.queryCircle(h.x, h.y, 165, (idx) => {
         const e = this.enemies[idx];
-        if (!e || e.dead || e.id === firstId) return;
+        if (!e || e.dead || e.id === excludeId) return;
         if (e.y < COMBAT_ZONES.PROJECTILE_HIT_MIN_Y) return;
         const dx = e.x - h.x;
         const dy = e.y - h.y;
         const d2 = dx * dx + dy * dy;
-        if (d2 <= (165 + e.radius) * (165 + e.radius) && d2 < bestD2) {
+        const rr = 165 + e.radius;
+        if (d2 <= rr * rr && d2 < bestD2) {
           bestD2 = d2;
           best = e;
         }
       });
+      if (
+        !best &&
+        s === 1 &&
+        firstTarget &&
+        !firstTarget.dead &&
+        firstTarget.y >= COMBAT_ZONES.PROJECTILE_HIT_MIN_Y
+      ) {
+        const dx = firstTarget.x - h.x;
+        const dy = firstTarget.y - h.y;
+        const rr = 165 + firstTarget.radius;
+        if (dx * dx + dy * dy <= rr * rr) {
+          best = firstTarget;
+        }
+      }
       if (!best) break;
       const target: EnemyInternal = best;
-      if (s === 0) firstId = target.id;
+      if (s === 0) firstTarget = target;
       fired += 1;
       this.applyDamageToEnemy(target, {
         source: 'armored_car',
@@ -3923,21 +3966,23 @@ class DeterministicBattleEngine implements BattleEngine {
           h.vy = clipped.y2;
         } else {
           let target = this.findEnemyById(h.targetEnemyId ?? null);
-          let reacquiring = false;
           if (!target || target.y < COMBAT_ZONES.GLOBAL_MIN_TRIGGER_Y) {
             // If previous focused target died (from another source) after >= 0.4s focus, trigger single meltdown nuke!
             if (h.hasFocusBranch && !h.focusNukeTriggered && (h.focusHeat ?? 0) >= 1) {
               this.triggerBeamFocusMeltdownNuke(h);
             }
             target = this.findNearestLegalBeamTarget();
-            reacquiring = true;
             if (target) {
               h.targetEnemyId = target.id;
+              h.isReacquiring = true;
               if (h.hasFocusBranch && h.focusEnemyId !== target.id) {
                 h.focusEnemyId = target.id;
                 h.focusElapsedSec = 0;
                 h.focusHeat = 0;
               }
+            } else {
+              h.targetEnemyId = undefined;
+              h.isReacquiring = false;
             }
           }
 
@@ -3947,9 +3992,12 @@ class DeterministicBattleEngine implements BattleEngine {
             const dy = target.y - h.y;
             const targetAngle = Math.atan2(dy, dx);
             const maxStep =
-              (reacquiring ? BEAM_REACQUIRE_ANGULAR_SPEED : BEAM_TRACK_ANGULAR_SPEED) * DT;
+              (h.isReacquiring ? BEAM_REACQUIRE_ANGULAR_SPEED : BEAM_TRACK_ANGULAR_SPEED) * DT;
             const delta = normalizeAngleDelta(targetAngle - h.angle);
             h.angle += clamp(delta, -maxStep, maxStep);
+            if (h.isReacquiring && Math.abs(delta) <= maxStep) {
+              h.isReacquiring = false;
+            }
             desiredDist = Math.hypot(dx, dy) + (hasPenetration ? 140 : 40);
             h.vx = target.x;
             h.vy = target.y;
@@ -4596,6 +4644,7 @@ class DeterministicBattleEngine implements BattleEngine {
               const dy = e.y - slamY;
               const rr = brakeRadius + e.radius;
               if (dx * dx + dy * dy <= rr * rr) {
+                if (!tryClaimEnemyConvoyBrakeSlam(e, convoyId)) return;
                 this.applyDamageToEnemy(e, {
                   source: h.source,
                   element: 'physical',

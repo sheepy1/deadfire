@@ -325,7 +325,7 @@ describe('v0.3.1 Active Skill State Machines, T3 Branches, Rank Scaling & Parent
         pickPreferred(
           focusEngine,
           ['beam_branch_focus', 'beam_dur', 'beam_extra'],
-          ['beam_branch_sweep'],
+          ['beam_branch_sweep', 'emp_strike', 'thermobaric', 'armored_car', 'dry_ice', 'cyclone', 'drone_strike'],
         );
         continue;
       }
@@ -685,5 +685,116 @@ describe('v0.3.1 Active Skill State Machines, T3 Branches, Rank Scaling & Parent
         expect(key in GUN_UPGRADE_MAP).toBe(false);
       }
     }
+  });
+
+  it('beam_ray persists 140°/s reacquire flick across multiple ticks until aligned with new target (02 §3.4)', () => {
+    const engine = createBattleEngine({
+      mode: 'campaign',
+      stageId: 1,
+      seed: 7310,
+      stats: makeStats({
+        atk: 5,
+        gunFireRateMult: 0.01,
+        maxWallHp: 50000,
+        startingSkillId: 'beam_ray',
+      }),
+    });
+
+    engine.step();
+    const internal = engine as unknown as {
+      enemies: Array<{
+        id: number;
+        x: number;
+        y: number;
+        hp: number;
+        maxHp: number;
+        speed: number;
+        dead: boolean;
+      }>;
+      pendingSpawns: unknown[];
+      skillCooldowns: Map<string, number>;
+    };
+
+    expect(internal.enemies.length).toBeGreaterThanOrEqual(2);
+    internal.pendingSpawns.length = 0;
+    internal.enemies.length = 2;
+
+    // Target A at (100, 300) has higher HP so highest_hp beam locks onto it first
+    const targetA = internal.enemies[0];
+    targetA.x = 100;
+    targetA.y = 300;
+    targetA.hp = 50000;
+    targetA.maxHp = 50000;
+    targetA.speed = 0;
+
+    // Target B at (440, 300) is ~36.34° away from Turret (270, 818)
+    const targetB = internal.enemies[1];
+    targetB.x = 440;
+    targetB.y = 300;
+    targetB.hp = 30000;
+    targetB.maxHp = 30000;
+    targetB.speed = 0;
+
+    internal.skillCooldowns.set('beam_ray', 0);
+
+    const angleA = Math.atan2(300 - 818, 100 - 270);
+    const angleB = Math.atan2(300 - 818, 440 - 270);
+    const totalArcDeg = (Math.abs(angleB - angleA) * 180) / Math.PI;
+    expect(totalArcDeg).toBeCloseTo(36.34, 1);
+
+    // Advance until beam enters tracking phase (0.08s acquiring -> tracking) locked onto Target A
+    let lockedOnA = false;
+    for (let t = 0; t < 20; t++) {
+      engine.step();
+      const beam = engine.getSnapshot().hazards.find((h) => h.kind === 'beam_ray');
+      if (beam && t >= 6 && Math.abs((beam.angle ?? 0) - angleA) < 0.01) {
+        lockedOnA = true;
+        break;
+      }
+    }
+    expect(lockedOnA).toBe(true);
+
+    // Kill Target A so the beam must reacquire Target B at 140°/s until aligned
+    targetA.hp = 0;
+    targetA.dead = true;
+
+    let prevAngle = angleA;
+    let flickTicks = 0;
+    let aligned = false;
+    const perTickDegSteps: number[] = [];
+
+    for (let t = 1; t <= 40; t++) {
+      engine.step();
+      const beam = engine.getSnapshot().hazards.find((h) => h.kind === 'beam_ray');
+      expect(beam).toBeDefined();
+      const curAngle = beam!.angle ?? 0;
+      const stepDeg = (Math.abs(curAngle - prevAngle) * 180) / Math.PI;
+      perTickDegSteps.push(stepDeg);
+      prevAngle = curAngle;
+      flickTicks = t;
+
+      if (Math.abs(curAngle - angleB) < 0.005) {
+        aligned = true;
+        break;
+      }
+    }
+
+    const flickSec = flickTicks / 60;
+    expect(aligned).toBe(true);
+    // At 140°/s (2.333°/tick), ~36.34° completes in ~16 ticks (~0.267s), NOT ~0.48s (29+ ticks at 72°/s)
+    expect(flickSec).toBeGreaterThanOrEqual(0.24);
+    expect(flickSec).toBeLessThanOrEqual(0.30);
+    // Interior flick ticks (ticks 2..14) must stay at 140°/s (~2.33°/tick), proving persistence past tick 1
+    for (let i = 1; i < Math.min(12, perTickDegSteps.length - 1); i++) {
+      expect(perTickDegSteps[i]).toBeCloseTo(140 / 60, 2);
+    }
+
+    // Once snapped onto Target B, isReacquiring clears so a sudden shift tracks at 72°/s (1.20°/tick)
+    targetB.x = 270;
+    engine.step();
+    const beamAfterShift = engine.getSnapshot().hazards.find((h) => h.kind === 'beam_ray');
+    expect(beamAfterShift).toBeDefined();
+    const postAlignStepDeg = (Math.abs((beamAfterShift!.angle ?? 0) - angleB) * 180) / Math.PI;
+    expect(postAlignStepDeg).toBeCloseTo(72 / 60, 2);
   });
 });
