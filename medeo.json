@@ -1,0 +1,80 @@
+{
+  "$schema": "https://medeo.app/schema/v1/medeo.json",
+  "name": "末日开火 Deadfire",
+  "version": "0.1.0",
+  "build": {
+    "shape": "static",
+    "output": "dist"
+  },
+  "capabilities": {
+    "games": true,
+    "viewer_sign_in": true,
+    "progress": true
+  },
+  "scopes": ["profile"],
+  "games": {
+    "authority": "host",
+    "players": {
+      "max": 2
+    }
+  },
+  "save": {
+    "maxKeys": 16,
+    "maxBytes": 131072
+  },
+  "season": "per-version",
+  "achievements": [
+    { "id": "first_clear", "name": "首战告捷", "points": 10 },
+    { "id": "stage_5_clear", "name": "突破防线", "points": 20 },
+    { "id": "stage_10_clear", "name": "废土指挥官", "points": 40 },
+    { "id": "stage_20_clear", "name": "末日终结者", "points": 100 },
+    { "id": "perfect_defense", "name": "铜墙铁壁", "points": 30 },
+    { "id": "kill_1000", "name": "割草达人", "points": 20 },
+    { "id": "kill_10000", "name": "尸潮清道夫", "points": 50 },
+    { "id": "synergy_first", "name": "元素共振", "points": 20 },
+    { "id": "synergy_3_in_run", "name": "究极流派", "points": 40 },
+    { "id": "red_gem_obtained", "name": "红光出货", "points": 50 },
+    { "id": "endless_wave_20", "name": "无尽生还者", "points": 40 },
+    { "id": "endless_wave_50", "name": "防线传说", "points": 100 }
+  ],
+  "boards": [
+    {
+      "id": "endless_wave",
+      "name": "无尽尸潮波次榜",
+      "metric": "custom",
+      "unit": "波",
+      "order": "desc",
+      "period": "weekly",
+      "scope": ["global"],
+      "verify": "T1",
+      "min": 1,
+      "max": 999,
+      "rate": { "perDay": 200 }
+    },
+    {
+      "id": "campaign_stage",
+      "name": "主线防线推进榜",
+      "metric": "custom",
+      "unit": "关",
+      "order": "desc",
+      "period": "all",
+      "scope": ["global"],
+      "verify": "T1",
+      "min": 1,
+      "max": 200,
+      "rate": { "perDay": 200 }
+    },
+    {
+      "id": "peak_dps",
+      "name": "单局巅峰秒伤榜",
+      "metric": "score",
+      "order": "desc",
+      "period": "weekly",
+      "scope": ["global"],
+      "verify": "T1",
+      "min": 1,
+      "max": 999999999,
+      "rate": { "perDay": 200 }
+    }
+  ]
+}
