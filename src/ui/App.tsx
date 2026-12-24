@@ -1,18 +1,50 @@
-import { useEffect, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Viewer } from '@one2x/medeo-sdk';
-import { BOARD_IDS } from '../data';
-import { ENGINE_VERSION } from '../engine';
-import type { LoadedProfile } from '../platform/store';
-import { getMedeoClient } from '../platform/medeoClient';
+import {
+  BOARD_IDS,
+  CORE_MAP,
+  DATA_SCHEMA_VERSION,
+  GUN_SKIN_MAP,
+  STAGE_MAP,
+  type BoardId,
+} from '../data';
+import { getAudioManager, type UiSoundKind } from '../audio';
+import type { BattleMode, RunSummary } from '../engine/types';
+import {
+  deriveCombatStats,
+  type BattleResultOutcomeData,
+  type PlayerProfile,
+} from '../meta';
+import { getMedeoClient, type RunMatchHandle } from '../platform/medeoClient';
+import type { MetaCommand, MetaDispatchResult } from '../platform/metaGateway';
+import { LobbyShell } from './lobby';
+import type { BattleResultPresentation } from './BattleView';
+
+// Strict L0 lazy split: PixiJS v8 + BattleScene + BattleEngine live in an async chunk
+const LazyBattleView = lazy(() => import('./BattleView'));
+
+interface ActiveBattleRun {
+  runKey: number;
+  mode: BattleMode;
+  stageId: number;
+  seed: number;
+}
 
 export function App() {
+  const client = getMedeoClient();
   const [viewer, setViewer] = useState<Viewer | null>(null);
-  const [profileState, setProfileState] = useState<LoadedProfile | null>(null);
-  const [paused, setPaused] = useState(false);
-  const [notice, setNotice] = useState<string>('M0 规格（v0.2.0）与平台脚手架已就绪');
+  const [profile, setProfile] = useState<PlayerProfile | null>(null);
+  const [externalPaused, setExternalPaused] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [activeRun, setActiveRun] = useState<ActiveBattleRun | null>(null);
+
+  const subjectRef = useRef<string>('offline_guest');
+  const profileRef = useRef<PlayerProfile | null>(null);
+  profileRef.current = profile;
+  const reqSeqRef = useRef(0);
+  const matchHandleRef = useRef<RunMatchHandle | null>(null);
 
   useEffect(() => {
-    const client = getMedeoClient();
     let mounted = true;
 
     if (client.signInFailure) {
@@ -20,10 +52,11 @@ export function App() {
     }
 
     const loadForSubject = async (subject: string, previousSubject: string | null) => {
+      subjectRef.current = subject;
       if (previousSubject) {
         const migrated = await client.store.migrateAnonymous?.(previousSubject, subject);
         if (migrated && mounted) {
-          setProfileState(migrated);
+          setProfile(migrated.profile);
           setNotice('已将匿名进度无损迁移到当前 Medeo 账号');
           void client.syncAchievements(migrated.profile.achievementsUnlocked);
           return;
@@ -31,7 +64,7 @@ export function App() {
       }
       const loaded = await client.store.load(subject);
       if (mounted) {
-        setProfileState(loaded);
+        setProfile(loaded.profile);
         if (loaded.profile.achievementsUnlocked.length > 0) {
           void client.syncAchievements(loaded.profile.achievementsUnlocked);
         }
@@ -43,7 +76,7 @@ export function App() {
       setViewer(v);
       const subject = v?.subject ?? 'offline_guest';
       void loadForSubject(subject, v?.previous_subject ?? null);
-      client.track('app_boot', { engine: ENGINE_VERSION, embedded: client.embedded });
+      client.track('app_boot', { schema: DATA_SCHEMA_VERSION, embedded: client.embedded });
     });
 
     const offViewer = client.onViewerChange((next) => {
@@ -51,10 +84,20 @@ export function App() {
       setViewer(next);
       void loadForSubject(next.subject, next.previous_subject);
     });
-    const offPause = client.onPause(() => mounted && setPaused(true));
-    const offResume = client.onResume(() => mounted && setPaused(false));
+    const offPause = client.onPause(() => {
+      if (!mounted) return;
+      setExternalPaused(true);
+      getAudioManager().setPaused(true);
+    });
+    const offResume = client.onResume(() => {
+      if (!mounted) return;
+      setExternalPaused(false);
+      getAudioManager().setPaused(false);
+    });
     const offReplaced = client.onSeatReplaced(() => {
-      if (mounted) setNotice('检测到本游戏已在你的另一个页面打开，当前页面已暂停联机排位');
+      if (mounted) {
+        setNotice('检测到本游戏已在你的另一个页面打开，当前页面已暂停联机排位');
+      }
     });
 
     return () => {
@@ -63,92 +106,243 @@ export function App() {
       offPause();
       offResume();
       offReplaced();
+      void matchHandleRef.current?.close();
     };
+  }, [client]);
+
+  // Idle silent warm-up of L1 battle chunk & atlas AFTER L0 lobby has painted
+  useEffect(() => {
+    if (!profile || activeRun) return;
+    const timer = setTimeout(() => {
+      void import('./BattleView');
+      void import('../scene/BattleScene').then((mod) => mod.preloadBattleAssets(1)).catch(() => {});
+    }, 1200);
+    return () => clearTimeout(timer);
+  }, [profile !== null, activeRun === null]);
+
+  const handleDispatch = useCallback(
+    async (cmd: MetaCommand): Promise<MetaDispatchResult> => {
+      const current = profileRef.current;
+      if (!current) {
+        return { ok: false, profile: current as unknown as PlayerProfile, reason: 'not_loaded' };
+      }
+      const reqId = `df_${Date.now()}_${++reqSeqRef.current}`;
+      const res = await client.metaGateway.dispatch(subjectRef.current, current, cmd, reqId);
+      if (res.ok) {
+        profileRef.current = res.profile;
+        setProfile(res.profile);
+        if (res.newAchievements && res.newAchievements.length > 0) {
+          void client.syncAchievements([...res.newAchievements]);
+        }
+      }
+      return res;
+    },
+    [client],
+  );
+
+  const handlePlayUiSound = useCallback((kind: UiSoundKind) => {
+    const audio = getAudioManager();
+    audio.unlock();
+    audio.playUi(kind);
   }, []);
 
-  const client = getMedeoClient();
+  const handleStartBattle = useCallback(
+    (mode: BattleMode, stageId: number) => {
+      // Synchronous click-handler AudioContext unlock for iOS / mobile Safari
+      const audio = getAudioManager();
+      audio.unlock();
+      audio.playUi('click');
+      audio.playBgm('battle');
 
-  const handleSignIn = async () => {
+      const seed = ((Date.now() ^ Math.imul(++reqSeqRef.current, 0x9e3779b1)) >>> 0) || 1337;
+      setActiveRun({
+        runKey: reqSeqRef.current,
+        mode,
+        stageId,
+        seed,
+      });
+
+      client.track('battle_start', { mode, stageId });
+      void client.beginRankedRun({ mode, stageId }).then((handle) => {
+        matchHandleRef.current = handle;
+      });
+    },
+    [client],
+  );
+
+  const handleRunComplete = useCallback(
+    async (summary: RunSummary): Promise<BattleResultPresentation> => {
+      const before = profileRef.current;
+      const prevStage = before?.stats.highestStageCleared ?? 0;
+      const prevEndless = before?.stats.bestEndlessWave ?? 0;
+      const prevDps = before?.stats.bestPeakDps ?? 0;
+
+      const res = await handleDispatch({ type: 'apply_battle_result', summary });
+      const data = res.data as BattleResultOutcomeData | undefined;
+
+      client.track('battle_end', {
+        mode: summary.mode,
+        stageId: summary.stageId,
+        victory: summary.victory,
+        wavesCleared: summary.wavesCleared,
+        kills: summary.kills,
+        peakDps: summary.peakDps,
+      });
+
+      // Submit T1 leaderboard scores only when strictly beating personal best and >= 1
+      const handle = matchHandleRef.current;
+      if (handle) {
+        try {
+          if (summary.mode === 'campaign' && summary.victory && summary.stageId > prevStage) {
+            await handle.submitScore(BOARD_IDS.CAMPAIGN_STAGE, summary.stageId, {
+              previousBest: prevStage,
+              meta: { stars: summary.stars },
+            });
+          }
+          if (summary.mode === 'endless' && summary.wavesCleared > prevEndless) {
+            await handle.submitScore(BOARD_IDS.ENDLESS_WAVE, summary.wavesCleared, {
+              previousBest: prevEndless,
+              meta: { kills: summary.kills },
+            });
+          }
+          if (summary.peakDps > prevDps) {
+            await handle.submitScore(BOARD_IDS.PEAK_DPS, summary.peakDps, {
+              previousBest: prevDps,
+              meta: { mode: summary.mode, stageId: summary.stageId },
+            });
+          }
+        } finally {
+          await handle.close();
+          if (matchHandleRef.current === handle) {
+            matchHandleRef.current = null;
+          }
+        }
+      }
+
+      if (!data) {
+        return { rewards: null };
+      }
+
+      return {
+        rewards: {
+          gold: data.gold,
+          diamond: data.diamond,
+          blueprints: data.blueprints,
+          normalKeys: data.normalKeys,
+          radiantKeys: data.radiantKeys,
+          washStones: data.washStones,
+          isFirstClear: data.isFirstClear,
+          unlockedCoreName: data.unlockedCoreId ? CORE_MAP[data.unlockedCoreId]?.name : undefined,
+          unlockedSkinName: data.unlockedSkinId ? GUN_SKIN_MAP[data.unlockedSkinId]?.name : undefined,
+        },
+        newRecords: data.newRecords,
+      };
+    },
+    [client, handleDispatch],
+  );
+
+  const handleRetreat = useCallback(() => {
+    const audio = getAudioManager();
+    audio.unlock();
+    audio.playUi('click');
+    audio.playBgm('lobby');
+    setActiveRun(null);
+    void matchHandleRef.current?.close();
+  }, []);
+
+  const handleRetry = useCallback(() => {
+    if (!activeRun) return;
+    handleStartBattle(activeRun.mode, activeRun.stageId);
+  }, [activeRun, handleStartBattle]);
+
+  const handleNextStage = useCallback(() => {
+    if (!activeRun || activeRun.mode !== 'campaign') return;
+    const nextId = Math.min(20, activeRun.stageId + 1);
+    if (STAGE_MAP[nextId]) {
+      handleStartBattle('campaign', nextId);
+    }
+  }, [activeRun, handleStartBattle]);
+
+  const handleOpenBoards = useCallback(
+    (boardId?: BoardId) => {
+      handlePlayUiSound('click');
+      void client.openBoards(boardId ?? BOARD_IDS.ENDLESS_WAVE);
+    },
+    [client, handlePlayUiSound],
+  );
+
+  const handleSignIn = useCallback(async () => {
+    handlePlayUiSound('click');
     const res = await client.signIn();
     if (!res.ok) {
       setNotice(`登录未完成（${res.reason ?? 'unknown'}），当前继续匿名游玩`);
     }
-  };
+  }, [client, handlePlayUiSound]);
 
-  const handleBoards = () => {
-    void client.openBoards(BOARD_IDS.ENDLESS_WAVE);
-  };
+  const handleSignOut = useCallback(() => {
+    handlePlayUiSound('click');
+    void client.signOut();
+  }, [client, handlePlayUiSound]);
+
+  const activeStats = useMemo(() => {
+    if (!profile || !activeRun) return null;
+    return deriveCombatStats(profile);
+    // Freeze stats for the active runKey so mid-battle profile changes do not mutate stats
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeRun?.runKey]);
 
   return (
     <div className="stage-frame">
-      <div className="portrait-shell">
-        <header className="top-bar">
-          <span className="badge">M0 · v0.2.0</span>
-          <span className="status-label">
-            {viewer?.kind === 'user'
-              ? viewer.profile?.name ?? viewer.subject
-              : viewer
-                ? `匿名先锋官 (${viewer.subject.slice(0, 8)})`
-                : '离线预览'}
-          </span>
-        </header>
-
-        <main className="hero-block">
-          <h1 className="hero-title">末日开火</h1>
-          <p className="hero-sub">DEADFIRE · BASTION SURVIVOR</p>
-
-          <section className="status-card" style={{ marginTop: 28, textAlign: 'left' }}>
-            <div className="status-row">
-              <span className="status-label">运行形态</span>
-              <span className="status-value">
-                {client.isLocalFallback ? '本地静态预览' : client.embedded ? 'Medeo 外壳嵌入' : 'Medeo 独立页'}
-              </span>
-            </div>
-            <div className="status-row">
-              <span className="status-label">云存档来源</span>
-              <span className="status-value">{profileState?.source ?? '加载中…'}</span>
-            </div>
-            <div className="status-row">
-              <span className="status-label">最高通关 / 无尽</span>
-              <span className="status-value">
-                第 {profileState?.profile.stats.highestStageCleared ?? 0} 关 /{' '}
-                {profileState?.profile.stats.bestEndlessWave ?? 0} 波
-              </span>
-            </div>
-            <div className="status-row">
-              <span className="status-label">外壳暂停状态</span>
-              <span className="status-value">{paused ? '已暂停（盖层打开）' : '活跃'}</span>
-            </div>
-            <div className="status-row">
-              <span className="status-label">状态说明</span>
-              <span className="status-value">{notice}</span>
-            </div>
-          </section>
-        </main>
-
-        <footer className="actions">
-          <button
-            className="btn btn-primary"
-            onClick={() => setNotice('M1 战斗引擎与 M2 战场纵切片将在规格拍板后开工')}
-          >
-            准备就绪 · 等待规格确认
-          </button>
-          <div className="btn-row">
-            <button className="btn btn-secondary" onClick={handleBoards}>
-              查看排行榜
-            </button>
-            {viewer?.kind === 'user' ? (
-              <button className="btn btn-secondary" onClick={() => void client.signOut()}>
-                退出账号
-              </button>
-            ) : (
-              <button className="btn btn-secondary" onClick={() => void handleSignIn()}>
-                Medeo 登录
-              </button>
-            )}
+      {!profile ? (
+        <div className="portrait-shell boot-shell">
+          <div className="hero-block">
+            <h1 className="hero-title">末日开火</h1>
+            <p className="hero-sub">DEADFIRE · 正在装载防线数据…</p>
           </div>
-        </footer>
-      </div>
+        </div>
+      ) : activeRun && activeStats ? (
+        <Suspense
+          fallback={
+            <div className="portrait-shell portrait-battle">
+              <div className="battle-loading-mask">
+                <div className="battle-loading-spinner" />
+                <span>加载战场渲染模块…</span>
+              </div>
+            </div>
+          }
+        >
+          <LazyBattleView
+            key={activeRun.runKey}
+            mode={activeRun.mode}
+            stageId={activeRun.stageId}
+            seed={activeRun.seed}
+            stats={activeStats}
+            externalPaused={externalPaused}
+            onRunComplete={handleRunComplete}
+            onRetry={handleRetry}
+            onNextStage={handleNextStage}
+            onRetreat={handleRetreat}
+            onOpenBoards={() =>
+              handleOpenBoards(
+                activeRun.mode === 'endless' ? BOARD_IDS.ENDLESS_WAVE : BOARD_IDS.CAMPAIGN_STAGE,
+              )
+            }
+          />
+        </Suspense>
+      ) : (
+        <LobbyShell
+          profile={profile}
+          viewer={viewer}
+          isLocalFallback={client.isLocalFallback}
+          notice={notice}
+          onDispatch={handleDispatch}
+          onStartBattle={handleStartBattle}
+          onOpenBoards={handleOpenBoards}
+          onSignIn={() => void handleSignIn()}
+          onSignOut={handleSignOut}
+          onPlayUiSound={handlePlayUiSound}
+        />
+      )}
     </div>
   );
 }
