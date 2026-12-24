@@ -237,6 +237,7 @@ describe('All 24 synergies, exclusivity & endless fallback cards', () => {
       seed: 5555,
       stats: makeStats({
         atk: 120,
+        gunFireRateMult: 0.35,
         maxWallHp: 20000,
         expBonus: 18,
         cdr: 0.4,
@@ -244,7 +245,7 @@ describe('All 24 synergies, exclusivity & endless fallback cards', () => {
       }),
     });
 
-    // Steer picks strictly into cyclone + beam_ray (wind + energy ONLY — zero fire/ice/electric!) to unlock syn_elemental_chaos
+    // Steer picks strictly into cyclone + beam_ray (wind + energy ONLY — zero fire/ice/electric/drone!) to unlock syn_elemental_chaos
     const targetBuild = new Set([
       'syn_elemental_chaos',
       'beam_ray',
@@ -275,6 +276,7 @@ describe('All 24 synergies, exclusivity & endless fallback cards', () => {
             o.cardId !== 'thermobaric' &&
             o.cardId !== 'dry_ice' &&
             o.cardId !== 'emp_strike' &&
+            o.cardId !== 'drone_strike' &&
             o.cardId !== 'syn_spread_fire' &&
             o.cardId !== 'syn_frost_rifle' &&
             o.cardId !== 'syn_volt_rifle',

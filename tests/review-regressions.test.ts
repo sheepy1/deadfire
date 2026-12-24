@@ -164,13 +164,13 @@ describe('Whole-repo review regression suite (P0/P1/P2 fixes)', () => {
     expect(hitsOnFirstEnemy).toBeGreaterThanOrEqual(2);
   });
 
-  it('Armored car: waits in standby until y >= 460, then plows straight upward with constant X, brakes at y=180, and retreats', () => {
+  it('Armored car: waits in standby until y >= 430, then plows straight upward with constant X, brakes at y=180, and retreats', () => {
     const base: CombatStats = deriveCombatStats(createInitialProfile(1700000000000, '2026-12-24'));
     const engine = createBattleEngine({
       mode: 'campaign',
       stageId: 1,
       seed: 202,
-      // Low gun ATK so vanguard ground zombies cross the y >= 460 armored car alert line
+      // Low gun ATK so vanguard ground zombies cross the y >= 430 armored car alert line
       stats: { ...base, atk: 5, startingSkillId: 'armored_car' },
     });
 
