@@ -14,6 +14,17 @@ import {
 import type { PlayerProfile } from '../../meta';
 import type { MetaCommand, MetaDispatchResult } from '../../platform/metaGateway';
 import { formatNumber, type UiSoundKind } from './format';
+import {
+  IconCheck,
+  IconDrone,
+  IconGold,
+  IconLock,
+  IconMedal,
+  IconRifle,
+  IconSweep,
+  IconTrophy,
+  IconWall,
+} from './TacticalIcons';
 
 export interface ArmoryTabProps {
   profile: PlayerProfile;
@@ -38,9 +49,19 @@ export function ArmoryTab({
   const wallCost = wallUpgradeCost(profile.wallLevel);
   const canUpgradeWall = !isWallMax && profile.currencies.gold >= wallCost;
   const curWallBonus = wallHpBonus(profile.wallLevel);
+  const maxWallBonus = wallHpBonus(MAX_WALL_LEVEL);
   const curReflectPct = Math.round(wallReflectMultiplier(profile.wallLevel) * 100);
+  const maxReflectPct = Math.round(wallReflectMultiplier(MAX_WALL_LEVEL) * 100);
   const nextReflectPct = Math.round(
     wallReflectMultiplier(Math.min(MAX_WALL_LEVEL, profile.wallLevel + 1)) * 100,
+  );
+  const wallArmorPct = Math.min(
+    100,
+    Math.max(8, Math.round((curWallBonus / Math.max(1, maxWallBonus)) * 100)),
+  );
+  const reflectBarPct = Math.min(
+    100,
+    Math.max(8, Math.round((curReflectPct / Math.max(1, maxReflectPct)) * 100)),
   );
 
   const unlockedSet = new Set(profile.achievementsUnlocked);
@@ -62,7 +83,7 @@ export function ArmoryTab({
     const res = await onDispatch({ type: 'equip_core', coreId });
     if (res.ok) {
       onPlayUiSound?.('click');
-      onFeedback(coreId ? '核心幻形已装配' : '已卸下核心幻形', 'ok');
+      onFeedback(coreId ? '核心伴飞宠物已出战' : '已卸下核心伴飞宠物', 'ok');
     }
   };
 
@@ -70,48 +91,95 @@ export function ArmoryTab({
     const res = await onDispatch({ type: 'equip_skin', skinId });
     if (res.ok) {
       onPlayUiSound?.('click');
-      onFeedback('枪械皮肤已切换', 'ok');
+      onFeedback('先锋官外观与枪械已切换', 'ok');
     }
   };
 
   return (
     <>
-      {/* Wall Fortification Upgrade */}
-      <div className="df-card">
+      {/* Wall Fortification with Visual Armor & Electric Grid Bars */}
+      <div className="df-card df-fort-card">
         <div className="df-card-header">
           <div>
-            <h3 className="df-section-title">
-              🛡️ 防线工事{' '}
+            <h3 className="df-section-title df-inline-icon">
+              <IconWall size={16} color="#38bdf8" />
+              <span>防线工事</span>
               <span style={{ color: '#facc15', fontSize: 12 }}>
                 Lv.{profile.wallLevel}/{MAX_WALL_LEVEL}
               </span>
             </h3>
             <div className="df-muted">
-              总城墙血量 {formatNumber(totalWallHp)}（工事加成 +{formatNumber(curWallBonus)}
-              {!isWallMax ? ' → +120' : ''}）
-            </div>
-            <div className="df-muted">
-              近战电网反伤：{curReflectPct}% ATK 雷伤
-              {!isWallMax ? ` → ${nextReflectPct}%` : '（已满级）'}
+              总城墙耐久 {formatNumber(totalWallHp)}（工事强化 +{formatNumber(curWallBonus)}）
             </div>
           </div>
 
           <button
             type="button"
-            className={`df-btn df-btn--sm ${canUpgradeWall ? 'df-btn--gold' : ''}`}
+            className={`df-btn df-btn--sm df-inline-icon ${canUpgradeWall ? 'df-btn--gold' : ''}`}
             disabled={!canUpgradeWall || busy}
             onClick={() => void handleUpgradeWall()}
           >
-            {isWallMax ? '已满级' : `升级 · ${formatNumber(wallCost)}金`}
+            {isWallMax ? (
+              '已满级'
+            ) : (
+              <>
+                <span>升级</span>
+                <IconGold size={11} color="#fbbf24" />
+                <span>{formatNumber(wallCost)}</span>
+              </>
+            )}
           </button>
+        </div>
+
+        <div className="df-fort-bars">
+          <div className="df-fort-bar-item">
+            <div className="df-fort-bar-meta">
+              <span className="df-inline-icon">
+                <IconWall size={11} color="#38bdf8" />
+                <span>复合护甲耐久</span>
+              </span>
+              <span className="df-fort-bar-val">
+                +{formatNumber(curWallBonus)}
+                {!isWallMax && <span className="df-stat-delta"> (+120)</span>}
+              </span>
+            </div>
+            <div className="df-progress-track">
+              <div
+                className="df-progress-fill df-progress-fill--cyan"
+                style={{ width: `${wallArmorPct}%` }}
+              />
+            </div>
+          </div>
+
+          <div className="df-fort-bar-item">
+            <div className="df-fort-bar-meta">
+              <span className="df-inline-icon">
+                <IconSweep size={11} color="#c084fc" />
+                <span>近战高压电网反伤</span>
+              </span>
+              <span className="df-fort-bar-val">
+                {curReflectPct}% 攻击力
+                {!isWallMax && <span className="df-stat-delta"> → {nextReflectPct}%</span>}
+              </span>
+            </div>
+            <div className="df-progress-track">
+              <div
+                className="df-progress-fill df-progress-fill--forge"
+                style={{ width: `${reflectBarPct}%` }}
+              />
+            </div>
+          </div>
         </div>
       </div>
 
-      {/* 4 Cores */}
+      {/* 4 Floating Core Companion Pets */}
       <div className="df-card">
         <div className="df-card-header">
-          <h3 className="df-section-title">⚛️ 核心幻形（{profile.unlockedCores.length}/4）</h3>
-          <span className="df-muted">开局自带 1 级专属主动技能</span>
+          <h3 className="df-section-title df-inline-icon">
+            <IconDrone size={16} color="#38bdf8" />
+            <span>核心伴飞宠物（{profile.unlockedCores.length}/4）</span>
+          </h3>
+          <span className="df-pill df-pill--unlock">伴飞宠物 · 开局自带技能</span>
         </div>
 
         <div className="df-armory-grid">
@@ -121,14 +189,43 @@ export function ArmoryTab({
             return (
               <div
                 key={core.id}
-                className={`df-armory-item ${equipped ? 'df-armory-item--equipped' : ''}`}
-                style={unlocked && !equipped ? { borderColor: core.accentColor } : undefined}
+                className={`df-armory-item df-showcase-card ${equipped ? 'df-armory-item--equipped' : ''} ${!unlocked ? 'df-showcase-card--locked' : ''}`}
+                style={
+                  unlocked && !equipped
+                    ? { borderColor: `${core.accentColor}99` }
+                    : undefined
+                }
               >
-                <div>
-                  <div style={{ fontSize: 12, fontWeight: 800, color: core.accentColor }}>
+                <div
+                  className="df-portrait-stage df-portrait-stage--pet"
+                  style={{
+                    background: `radial-gradient(circle at 50% 62%, ${core.accentColor}30 0%, rgba(11, 16, 26, 0.92) 74%)`,
+                  }}
+                >
+                  <div className="df-portrait-fallback-icon">
+                    <IconDrone size={30} color={core.accentColor} />
+                  </div>
+                  <img
+                    src={`/assets/portraits/${core.id}.webp`}
+                    alt={core.name}
+                    className="df-portrait-img df-pet-float"
+                    onError={(e) => {
+                      e.currentTarget.style.display = 'none';
+                    }}
+                  />
+                  {equipped && <span className="df-showcase-equipped-tag">出战中</span>}
+                  {!unlocked && (
+                    <span className="df-showcase-lock-badge">
+                      <IconLock size={11} color="#cbd5e1" />
+                    </span>
+                  )}
+                </div>
+
+                <div className="df-showcase-body">
+                  <div style={{ fontSize: 12.5, fontWeight: 900, color: core.accentColor }}>
                     {core.name}
                   </div>
-                  <div className="df-muted" style={{ marginTop: 3 }}>
+                  <div className="df-muted" style={{ marginTop: 2, lineHeight: 1.35 }}>
                     {core.description}
                   </div>
                 </div>
@@ -140,10 +237,13 @@ export function ArmoryTab({
                     disabled={busy}
                     onClick={() => void handleEquipCore(equipped ? null : core.id)}
                   >
-                    {equipped ? '卸下核心' : '装配核心'}
+                    {equipped ? '卸下伴飞' : '装配出战'}
                   </button>
                 ) : (
-                  <span className="df-pill">🔒 通关第 {core.unlockStage} 关解锁</span>
+                  <span className="df-pill df-inline-icon">
+                    <IconLock size={10} color="#94a3b8" />
+                    <span>通第 {core.unlockStage} 关解锁</span>
+                  </span>
                 )}
               </div>
             );
@@ -151,11 +251,14 @@ export function ArmoryTab({
         </div>
       </div>
 
-      {/* 4 Gun Skins */}
+      {/* 4 Vanguard Hero Skins & Weapons */}
       <div className="df-card">
         <div className="df-card-header">
-          <h3 className="df-section-title">🔫 枪械皮肤（{profile.unlockedSkins.length}/4）</h3>
-          <span className="df-muted">永久加成主武器性能</span>
+          <h3 className="df-section-title df-inline-icon">
+            <IconRifle size={16} color="#fb923c" />
+            <span>先锋官外观与枪械（{profile.unlockedSkins.length}/4）</span>
+          </h3>
+          <span className="df-pill df-pill--t0">真人外观 &amp; 武器</span>
         </div>
 
         <div className="df-armory-grid">
@@ -165,14 +268,43 @@ export function ArmoryTab({
             return (
               <div
                 key={skin.id}
-                className={`df-armory-item ${equipped ? 'df-armory-item--equipped' : ''}`}
-                style={unlocked && !equipped ? { borderColor: skin.accentColor } : undefined}
+                className={`df-armory-item df-showcase-card ${equipped ? 'df-armory-item--equipped' : ''} ${!unlocked ? 'df-showcase-card--locked' : ''}`}
+                style={
+                  unlocked && !equipped
+                    ? { borderColor: `${skin.accentColor}99` }
+                    : undefined
+                }
               >
-                <div>
-                  <div style={{ fontSize: 12, fontWeight: 800, color: skin.accentColor }}>
+                <div
+                  className="df-portrait-stage df-portrait-stage--hero"
+                  style={{
+                    background: `radial-gradient(circle at 50% 72%, ${skin.accentColor}2e 0%, rgba(11, 16, 26, 0.94) 76%)`,
+                  }}
+                >
+                  <div className="df-portrait-fallback-icon">
+                    <IconRifle size={30} color={skin.accentColor} />
+                  </div>
+                  <img
+                    src={`/assets/portraits/hero_${skin.id}.webp`}
+                    alt={skin.name}
+                    className="df-portrait-img df-hero-portrait"
+                    onError={(e) => {
+                      e.currentTarget.style.display = 'none';
+                    }}
+                  />
+                  {equipped && <span className="df-showcase-equipped-tag">已装备</span>}
+                  {!unlocked && (
+                    <span className="df-showcase-lock-badge">
+                      <IconLock size={11} color="#cbd5e1" />
+                    </span>
+                  )}
+                </div>
+
+                <div className="df-showcase-body">
+                  <div style={{ fontSize: 12.5, fontWeight: 900, color: skin.accentColor }}>
                     {skin.name}
                   </div>
-                  <div className="df-muted" style={{ marginTop: 3 }}>
+                  <div className="df-muted" style={{ marginTop: 2, lineHeight: 1.35 }}>
                     {skin.description}
                   </div>
                 </div>
@@ -184,10 +316,13 @@ export function ArmoryTab({
                     disabled={busy || equipped}
                     onClick={() => void handleEquipSkin(skin.id)}
                   >
-                    {equipped ? '已装备' : '切换枪皮'}
+                    {equipped ? '当前装配' : '切换外观'}
                   </button>
                 ) : (
-                  <span className="df-pill">🔒 通关第 {skin.unlockStage} 关解锁</span>
+                  <span className="df-pill df-inline-icon">
+                    <IconLock size={10} color="#94a3b8" />
+                    <span>通第 {skin.unlockStage} 关解锁</span>
+                  </span>
                 )}
               </div>
             );
@@ -199,7 +334,10 @@ export function ArmoryTab({
       <div className="df-card">
         <div className="df-card-header">
           <div>
-            <h3 className="df-section-title">🏆 全服排行榜</h3>
+            <h3 className="df-section-title df-inline-icon">
+              <IconTrophy size={16} color="#facc15" />
+              <span>全服排行榜</span>
+            </h3>
             <div className="df-muted">
               主线第 {profile.stats.highestStageCleared} 关 · 无尽 {profile.stats.bestEndlessWave}{' '}
               波 · 巅峰秒伤 {formatNumber(profile.stats.bestPeakDps)}
@@ -213,7 +351,7 @@ export function ArmoryTab({
               onOpenBoards();
             }}
           >
-            查看全服排行榜
+            查看全服榜
           </button>
         </div>
 
@@ -254,8 +392,11 @@ export function ArmoryTab({
       {/* 12 Achievements Overview */}
       <div className="df-card">
         <div className="df-card-header">
-          <h3 className="df-section-title">
-            🎖️ 战场成就（{unlockedSet.size}/{ACHIEVEMENTS.length}）
+          <h3 className="df-section-title df-inline-icon">
+            <IconMedal size={16} color="#facc15" />
+            <span>
+              战场成就（{unlockedSet.size}/{ACHIEVEMENTS.length}）
+            </span>
           </h3>
           <span className="df-pill df-pill--t0">
             {earnedPoints} / {totalPoints} 点
@@ -270,12 +411,14 @@ export function ArmoryTab({
                 key={ach.id}
                 className={`df-ach-row ${done ? 'df-ach-row--done' : ''}`}
               >
-                <div>
-                  <div style={{ fontSize: 12, fontWeight: 800 }}>
-                    {done ? '✅ ' : '⬜ '}
-                    {ach.name}
+                <div className="df-ach-left">
+                  <span className={`df-ach-check ${done ? 'is-done' : ''}`}>
+                    {done && <IconCheck size={11} color="#052e16" />}
+                  </span>
+                  <div>
+                    <div style={{ fontSize: 12, fontWeight: 800 }}>{ach.name}</div>
+                    <div className="df-muted">{ach.description}</div>
                   </div>
-                  <div className="df-muted">{ach.description}</div>
                 </div>
                 <span className={`df-pill ${done ? 'df-pill--ok' : ''}`}>+{ach.points}</span>
               </div>

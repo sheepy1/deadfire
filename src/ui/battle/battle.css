@@ -1,6 +1,6 @@
 /* ============================================================================
-   Deadfire Battle HUD & Modals (Scoped under .df-battle-* / .df-modal-*)
-   Post-apocalyptic wasteland steel × high-saturation elemental sci-fi UI
+   Deadfire Commercial Military Battle HUD & Modals (Scoped under .df-*)
+   Translucent beveled steel × high-saturation sci-fi combat interface
    ============================================================================ */
 
 .df-battle-overlay {
@@ -16,12 +16,19 @@
   user-select: none;
 }
 
-/* ---------- Top HUD ---------- */
+.df-btn-inline {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+}
+
+/* ---------------- Top Military HUD Stack ---------------- */
 .df-hud-top-stack {
   display: flex;
   flex-direction: column;
   gap: 5px;
-  padding: max(8px, env(safe-area-inset-top)) 10px 0;
+  padding: max(8px, env(safe-area-inset-top, 0px)) 10px 0;
 }
 
 .df-hud-top-bar {
@@ -29,12 +36,16 @@
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  background: linear-gradient(180deg, rgba(11, 15, 24, 0.88) 0%, rgba(15, 21, 34, 0.78) 100%);
-  border: 1px solid rgba(100, 116, 139, 0.35);
-  border-radius: 12px;
-  padding: 6px 8px;
-  backdrop-filter: blur(8px);
-  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+  background: linear-gradient(180deg, rgba(10, 16, 28, 0.84) 0%, rgba(14, 21, 36, 0.72) 100%);
+  border: 1px solid rgba(125, 148, 184, 0.36);
+  border-top-color: rgba(186, 214, 255, 0.28);
+  border-radius: 10px;
+  clip-path: polygon(0 0, calc(100% - 10px) 0, 100% 10px, 100% 100%, 10px 100%, 0 calc(100% - 10px));
+  padding: 6px 9px;
+  backdrop-filter: blur(10px);
+  box-shadow:
+    0 8px 22px rgba(0, 0, 0, 0.45),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08);
   pointer-events: auto;
 }
 
@@ -50,28 +61,35 @@
   align-items: center;
   gap: 5px;
   font-size: 12px;
-  font-weight: 800;
+  font-weight: 900;
   letter-spacing: 0.3px;
   color: #f8fafc;
   white-space: nowrap;
+  overflow: hidden;
+}
+
+.df-hud-wave-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .df-hud-mode-pill {
   display: inline-flex;
   align-items: center;
   padding: 1px 6px;
-  border-radius: 5px;
+  border-radius: 4px;
   font-size: 10px;
-  font-weight: 800;
-  background: rgba(255, 107, 43, 0.22);
-  border: 1px solid rgba(255, 107, 43, 0.55);
-  color: #ffb38a;
+  font-weight: 900;
+  background: linear-gradient(90deg, rgba(255, 107, 43, 0.28), rgba(245, 158, 11, 0.2));
+  border: 1px solid rgba(255, 107, 43, 0.65);
+  color: #ffd0b0;
+  flex-shrink: 0;
 }
 
 .df-hud-mode-pill.is-endless {
-  background: rgba(168, 85, 247, 0.22);
-  border-color: rgba(168, 85, 247, 0.6);
-  color: #e9d5ff;
+  background: linear-gradient(90deg, rgba(168, 85, 247, 0.3), rgba(124, 58, 237, 0.22));
+  border-color: rgba(192, 132, 252, 0.7);
+  color: #f3e8ff;
 }
 
 .df-hud-dps-row {
@@ -85,12 +103,12 @@
 
 .df-hud-dps-val {
   color: #fde047;
-  font-weight: 700;
+  font-weight: 800;
 }
 
 .df-hud-peak-val {
   color: #fb923c;
-  font-weight: 700;
+  font-weight: 800;
 }
 
 .df-hud-controls {
@@ -104,32 +122,35 @@
   height: 30px;
   min-width: 30px;
   padding: 0 7px;
-  border-radius: 8px;
-  border: 1px solid rgba(148, 163, 184, 0.3);
-  background: rgba(24, 33, 50, 0.9);
+  border-radius: 7px;
+  border: 1px solid rgba(148, 163, 184, 0.34);
+  background: linear-gradient(180deg, rgba(31, 43, 66, 0.9) 0%, rgba(16, 24, 39, 0.92) 100%);
   color: #e2e8f0;
   font-size: 11.5px;
-  font-weight: 800;
+  font-weight: 900;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  transition: transform 0.1s ease, background 0.15s ease, border-color 0.15s ease;
+  box-shadow:
+    0 2px 0 rgba(5, 8, 15, 0.85),
+    inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  transition: transform 0.08s ease, background 0.15s ease, border-color 0.15s ease;
 }
 
 .df-hud-ctrl-btn:active {
-  transform: scale(0.94);
+  transform: translateY(1px) scale(0.95);
 }
 
 .df-hud-ctrl-btn.is-speed-2x {
-  background: linear-gradient(135deg, rgba(255, 107, 43, 0.32), rgba(245, 158, 11, 0.32));
+  background: linear-gradient(180deg, rgba(255, 107, 43, 0.42), rgba(180, 62, 16, 0.48));
   border-color: #f59e0b;
-  color: #fde68a;
-  box-shadow: 0 0 10px rgba(245, 158, 11, 0.35);
+  color: #fef08a;
+  box-shadow: 0 0 12px rgba(245, 158, 11, 0.45);
 }
 
 .df-hud-ctrl-btn.is-muted {
-  border-color: rgba(248, 113, 113, 0.55);
+  border-color: rgba(248, 113, 113, 0.6);
   color: #fca5a5;
 }
 
@@ -142,14 +163,14 @@
 
 .df-hud-lv-badge {
   flex-shrink: 0;
-  padding: 1px 7px;
-  border-radius: 999px;
-  background: linear-gradient(90deg, #0ea5e9, #38bdf8);
-  color: #06131f;
+  padding: 1px 8px;
+  border-radius: 5px;
+  background: linear-gradient(90deg, #0284c7, #38bdf8);
+  color: #04121f;
   font-size: 10.5px;
   font-weight: 900;
-  letter-spacing: 0.4px;
-  box-shadow: 0 0 10px rgba(56, 189, 248, 0.45);
+  letter-spacing: 0.5px;
+  box-shadow: 0 0 12px rgba(56, 189, 248, 0.5);
 }
 
 .df-hud-exp-track {
@@ -157,39 +178,43 @@
   flex: 1;
   height: 7px;
   border-radius: 999px;
-  background: rgba(15, 23, 42, 0.85);
-  border: 1px solid rgba(56, 189, 248, 0.32);
+  background: rgba(11, 17, 30, 0.82);
+  border: 1px solid rgba(56, 189, 248, 0.36);
   overflow: hidden;
+  box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.7);
 }
 
 .df-hud-exp-fill {
   height: 100%;
   border-radius: 999px;
-  background: linear-gradient(90deg, #0284c7 0%, #38bdf8 60%, #bae6fd 100%);
+  background: linear-gradient(90deg, #0284c7 0%, #38bdf8 55%, #e0f2fe 100%);
   transition: width 0.14s ease-out;
-  box-shadow: 0 0 8px rgba(56, 189, 248, 0.7);
+  box-shadow: 0 0 10px rgba(56, 189, 248, 0.8);
 }
 
 .df-hud-pending-lv {
   flex-shrink: 0;
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: rgba(250, 204, 21, 0.25);
+  padding: 1px 7px;
+  border-radius: 5px;
+  background: rgba(250, 204, 21, 0.28);
   border: 1px solid #facc15;
   color: #fef08a;
   font-size: 10px;
-  font-weight: 800;
+  font-weight: 900;
   animation: dfPulseGlow 1.1s ease-in-out infinite;
 }
 
-/* ---------- Boss HP & Frost Shield Bar ---------- */
+/* ---------------- Boss HP & Frost Shield Bar ---------------- */
 .df-boss-bar-wrap {
   margin-top: 2px;
-  background: linear-gradient(180deg, rgba(35, 10, 14, 0.9) 0%, rgba(18, 9, 14, 0.86) 100%);
-  border: 1px solid rgba(239, 68, 68, 0.65);
-  border-radius: 10px;
+  background: linear-gradient(180deg, rgba(44, 10, 16, 0.88) 0%, rgba(18, 8, 14, 0.84) 100%);
+  border: 1px solid rgba(239, 68, 68, 0.72);
+  border-radius: 9px;
   padding: 6px 9px;
-  box-shadow: 0 4px 16px rgba(220, 38, 38, 0.32);
+  backdrop-filter: blur(6px);
+  box-shadow:
+    0 6px 20px rgba(220, 38, 38, 0.38),
+    inset 0 1px 0 rgba(254, 202, 202, 0.2);
 }
 
 .df-boss-bar-head {
@@ -207,13 +232,16 @@
   font-size: 12px;
   font-weight: 900;
   color: #fecaca;
-  letter-spacing: 0.5px;
+  letter-spacing: 0.4px;
 }
 
 .df-boss-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
   padding: 1px 5px;
   border-radius: 4px;
-  background: #dc2626;
+  background: linear-gradient(90deg, #dc2626, #ef4444);
   color: #fff;
   font-size: 9.5px;
   font-weight: 900;
@@ -221,7 +249,7 @@
 
 .df-boss-hp-text {
   font-size: 11px;
-  font-weight: 700;
+  font-weight: 800;
   color: #fca5a5;
   font-variant-numeric: tabular-nums;
 }
@@ -229,15 +257,16 @@
 .df-boss-hp-track {
   position: relative;
   height: 10px;
-  border-radius: 5px;
-  background: rgba(15, 7, 10, 0.95);
-  border: 1px solid rgba(248, 113, 113, 0.35);
+  border-radius: 4px;
+  background: rgba(15, 7, 10, 0.94);
+  border: 1px solid rgba(248, 113, 113, 0.4);
   overflow: hidden;
 }
 
 .df-boss-hp-fill {
   height: 100%;
   background: linear-gradient(90deg, #b91c1c 0%, #ef4444 55%, #fb923c 100%);
+  box-shadow: 0 0 10px rgba(239, 68, 68, 0.75);
   transition: width 0.12s linear;
 }
 
@@ -249,6 +278,9 @@
 }
 
 .df-boss-shield-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
   font-size: 10px;
   font-weight: 800;
   color: #7dd3fc;
@@ -260,24 +292,29 @@
   height: 6px;
   border-radius: 999px;
   background: rgba(8, 22, 36, 0.92);
-  border: 1px solid rgba(56, 189, 248, 0.55);
+  border: 1px solid rgba(56, 189, 248, 0.6);
   overflow: hidden;
 }
 
 .df-boss-shield-fill {
   height: 100%;
   background: linear-gradient(90deg, #0284c7, #38bdf8, #e0f2fe);
-  box-shadow: 0 0 8px rgba(56, 189, 248, 0.8);
+  box-shadow: 0 0 8px rgba(56, 189, 248, 0.85);
   transition: width 0.12s linear;
 }
 
-/* ---------- Bottom Safe Zone (y >= 850 equivalent) ---------- */
+/* ---------------- Bottom Safe Zone Tactical Deck ---------------- */
 .df-hud-bottom-safe {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 8px 10px max(10px, env(safe-area-inset-bottom));
-  background: linear-gradient(180deg, rgba(9, 12, 18, 0) 0%, rgba(9, 12, 18, 0.86) 28%, rgba(7, 10, 16, 0.96) 100%);
+  padding: 10px 10px max(10px, env(safe-area-inset-bottom, 0px));
+  background: linear-gradient(
+    180deg,
+    rgba(8, 12, 20, 0) 0%,
+    rgba(8, 12, 20, 0.72) 24%,
+    rgba(7, 10, 17, 0.92) 100%
+  );
   pointer-events: auto;
 }
 
@@ -300,17 +337,17 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 2px 7px;
+  padding: 2px 8px;
   border-radius: 999px;
-  background: linear-gradient(90deg, rgba(250, 204, 21, 0.2), rgba(245, 158, 11, 0.16));
-  border: 1px solid rgba(250, 204, 21, 0.72);
+  background: linear-gradient(90deg, rgba(250, 204, 21, 0.24), rgba(245, 158, 11, 0.18));
+  border: 1px solid rgba(250, 204, 21, 0.78);
   color: #fef08a;
   font-size: 10.5px;
-  font-weight: 800;
-  box-shadow: 0 0 10px rgba(250, 204, 21, 0.25);
+  font-weight: 900;
+  box-shadow: 0 0 12px rgba(250, 204, 21, 0.3);
 }
 
-/* Wall HP Bar */
+/* Wall HP Bar with Diagonal Energy Stripes & Segmented Ticks */
 .df-wall-row {
   display: flex;
   align-items: center;
@@ -320,34 +357,66 @@
 .df-wall-bar-outer {
   position: relative;
   flex: 1;
-  height: 20px;
-  border-radius: 8px;
-  background: rgba(15, 23, 42, 0.92);
-  border: 1px solid rgba(148, 163, 184, 0.35);
+  height: 22px;
+  border-radius: 7px;
+  background: rgba(11, 17, 30, 0.88);
+  border: 1px solid rgba(148, 163, 184, 0.42);
   overflow: hidden;
-  box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.65);
+  box-shadow:
+    inset 0 2px 6px rgba(0, 0, 0, 0.75),
+    0 2px 8px rgba(0, 0, 0, 0.35);
 }
 
 .df-wall-bar-outer.is-danger {
-  border-color: rgba(239, 68, 68, 0.85);
-  animation: dfWallDanger 0.9s ease-in-out infinite;
+  border-color: rgba(239, 68, 68, 0.9);
+  animation: dfWallDanger 0.85s ease-in-out infinite;
 }
 
 .df-wall-bar-fill {
+  position: relative;
   height: 100%;
   transition: width 0.15s ease-out;
+  overflow: hidden;
+}
+
+.df-wall-bar-fill::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: repeating-linear-gradient(
+    -55deg,
+    rgba(255, 255, 255, 0.2) 0px,
+    rgba(255, 255, 255, 0.2) 7px,
+    transparent 7px,
+    transparent 14px
+  );
+  background-size: 28px 28px;
+  animation: dfStripeScroll 1.2s linear infinite;
 }
 
 .df-wall-bar-fill.is-high {
-  background: linear-gradient(90deg, #16a34a 0%, #4ade80 100%);
+  background: linear-gradient(90deg, #15803d 0%, #22c55e 60%, #4ade80 100%);
 }
 
 .df-wall-bar-fill.is-mid {
-  background: linear-gradient(90deg, #d97706 0%, #facc15 100%);
+  background: linear-gradient(90deg, #b45309 0%, #f59e0b 60%, #fde047 100%);
 }
 
 .df-wall-bar-fill.is-low {
-  background: linear-gradient(90deg, #b91c1c 0%, #ef4444 100%);
+  background: linear-gradient(90deg, #991b1b 0%, #dc2626 55%, #f87171 100%);
+}
+
+.df-wall-bar-ticks {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: repeating-linear-gradient(
+    90deg,
+    transparent 0%,
+    transparent calc(20% - 1px),
+    rgba(7, 10, 18, 0.45) calc(20% - 1px),
+    rgba(7, 10, 18, 0.45) 20%
+  );
 }
 
 .df-wall-bar-label {
@@ -358,10 +427,16 @@
   justify-content: space-between;
   padding: 0 8px;
   font-size: 11px;
-  font-weight: 800;
+  font-weight: 900;
   color: #ffffff;
-  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.9);
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.95);
   font-variant-numeric: tabular-nums;
+}
+
+.df-wall-title-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
 }
 
 .df-wall-badges {
@@ -378,38 +453,39 @@
   height: 22px;
   padding: 0 6px;
   border-radius: 6px;
-  font-size: 10.5px;
-  font-weight: 800;
+  font-size: 10px;
+  font-weight: 900;
   white-space: nowrap;
 }
 
 .df-wall-badge.is-immune {
-  background: rgba(56, 189, 248, 0.2);
-  border: 1px solid rgba(56, 189, 248, 0.65);
+  background: rgba(14, 165, 233, 0.24);
+  border: 1px solid rgba(56, 189, 248, 0.72);
   color: #bae6fd;
+  box-shadow: 0 0 8px rgba(56, 189, 248, 0.28);
 }
 
 .df-wall-badge.is-invuln {
-  background: rgba(250, 204, 21, 0.24);
+  background: rgba(250, 204, 21, 0.26);
   border: 1px solid #facc15;
   color: #fef08a;
   animation: dfPulseGlow 0.7s ease-in-out infinite;
 }
 
 .df-wall-badge.is-pulse-ready {
-  background: rgba(45, 212, 191, 0.18);
-  border: 1px solid rgba(45, 212, 191, 0.7);
+  background: rgba(20, 184, 166, 0.22);
+  border: 1px solid rgba(45, 212, 191, 0.75);
   color: #99f6e4;
-  box-shadow: 0 0 8px rgba(45, 212, 191, 0.35);
+  box-shadow: 0 0 10px rgba(45, 212, 191, 0.35);
 }
 
 .df-wall-badge.is-pulse-used {
-  background: rgba(30, 41, 59, 0.7);
+  background: rgba(30, 41, 59, 0.65);
   border: 1px solid rgba(71, 85, 105, 0.5);
   color: #64748b;
 }
 
-/* 4 Active Skill Slots */
+/* 4 Sci-Fi Active Skill Module Slots */
 .df-skill-slots {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -418,28 +494,43 @@
 
 .df-skill-slot {
   position: relative;
-  height: 48px;
+  height: 52px;
   border-radius: 10px;
-  background: rgba(15, 23, 38, 0.88);
-  border: 1px solid rgba(71, 85, 105, 0.45);
+  background: rgba(12, 19, 33, 0.88);
+  border: 1.5px solid rgba(71, 85, 105, 0.48);
   overflow: hidden;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  padding: 3px 4px;
+  gap: 2px;
+  padding: 4px;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
 
 .df-skill-slot.is-empty {
   border-style: dashed;
-  border-color: rgba(71, 85, 105, 0.35);
+  border-color: rgba(71, 85, 105, 0.38);
   color: #475569;
-  font-size: 10px;
-  font-weight: 700;
+  font-size: 9.5px;
+  font-weight: 800;
 }
 
-.df-skill-slot.is-ready {
-  box-shadow: inset 0 0 12px rgba(255, 255, 255, 0.08);
+.df-skill-empty-idx {
+  font-size: 11px;
+  font-weight: 900;
+  color: #334155;
+  font-variant-numeric: tabular-nums;
+}
+
+.df-skill-slot.is-ready::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 15%;
+  right: 15%;
+  height: 2px;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.65), transparent);
 }
 
 .df-skill-slot-cd-mask {
@@ -447,7 +538,8 @@
   left: 0;
   right: 0;
   bottom: 0;
-  background: rgba(6, 9, 15, 0.74);
+  background: rgba(4, 7, 14, 0.78);
+  border-top: 1px solid rgba(148, 163, 184, 0.35);
   pointer-events: none;
   transition: height 0.08s linear;
 }
@@ -455,21 +547,23 @@
 .df-skill-slot-glyph {
   position: relative;
   z-index: 2;
-  font-size: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   line-height: 1;
 }
 
 .df-skill-slot-name {
   position: relative;
   z-index: 2;
-  margin-top: 2px;
-  font-size: 10px;
-  font-weight: 800;
+  font-size: 9.5px;
+  font-weight: 900;
   color: #f1f5f9;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
   max-width: 100%;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.8);
 }
 
 .df-skill-slot-rank {
@@ -479,10 +573,10 @@
   z-index: 3;
   padding: 0 4px;
   border-radius: 4px;
-  background: rgba(2, 6, 23, 0.82);
-  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(2, 6, 23, 0.86);
+  border: 1px solid rgba(250, 204, 21, 0.45);
   color: #fde047;
-  font-size: 9px;
+  font-size: 8.5px;
   font-weight: 900;
   line-height: 1.35;
 }
@@ -494,15 +588,15 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  background: rgba(2, 6, 23, 0.35);
+  background: rgba(2, 6, 23, 0.32);
   color: #f8fafc;
   font-size: 13px;
   font-weight: 900;
-  text-shadow: 0 1px 4px #000;
+  text-shadow: 0 1px 5px #000;
   font-variant-numeric: tabular-nums;
 }
 
-/* ---------- Boss Alert Banner (2.5s Hazard Animation) ---------- */
+/* ---------------- Boss Alert Banner (2.5s Hazard Animation) ---------------- */
 .df-boss-alert-layer {
   position: absolute;
   left: 0;
@@ -528,29 +622,33 @@
 }
 
 .df-boss-alert-body {
-  background: linear-gradient(90deg, rgba(15, 5, 8, 0.92) 0%, rgba(127, 29, 29, 0.94) 50%, rgba(15, 5, 8, 0.92) 100%);
-  border-top: 1px solid rgba(254, 202, 202, 0.5);
-  border-bottom: 1px solid rgba(254, 202, 202, 0.5);
-  padding: 12px 16px;
+  background: linear-gradient(90deg, rgba(15, 5, 8, 0.94) 0%, rgba(138, 22, 22, 0.95) 50%, rgba(15, 5, 8, 0.94) 100%);
+  border-top: 1px solid rgba(254, 202, 202, 0.55);
+  border-bottom: 1px solid rgba(254, 202, 202, 0.55);
+  padding: 13px 16px;
   text-align: center;
-  box-shadow: 0 12px 36px rgba(220, 38, 38, 0.55);
+  box-shadow: 0 14px 40px rgba(220, 38, 38, 0.62);
 }
 
 .df-boss-alert-kicker {
-  font-size: 10.5px;
+  font-size: 10px;
   font-weight: 900;
-  letter-spacing: 4px;
+  letter-spacing: 3.5px;
   color: #fca5a5;
   text-transform: uppercase;
 }
 
 .df-boss-alert-title {
-  margin: 4px 0 0;
+  margin: 5px 0 0;
   font-size: 24px;
   font-weight: 900;
   letter-spacing: 2px;
   color: #ffffff;
-  text-shadow: 0 0 18px rgba(239, 68, 68, 0.95);
+  text-shadow: 0 0 20px rgba(239, 68, 68, 0.95);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
 }
 
 .df-boss-alert-desc {
@@ -560,19 +658,19 @@
   line-height: 1.35;
 }
 
-/* ---------- Shared Modal Backdrop & Tactical Surface ---------- */
+/* ---------------- Shared Modal Backdrop & Tactical Surface ---------------- */
 .df-modal-backdrop {
   position: absolute;
   inset: 0;
   z-index: 40;
-  background: rgba(5, 8, 14, 0.8);
+  background: rgba(4, 7, 13, 0.82);
   backdrop-filter: blur(8px);
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 14px;
   pointer-events: auto;
-  animation: dfModalFadeIn 0.18s ease-out;
+  animation: dfModalFadeIn 0.16s ease-out;
 }
 
 .df-modal-panel {
@@ -580,18 +678,24 @@
   max-width: 396px;
   max-height: 92%;
   overflow-y: auto;
-  background: linear-gradient(180deg, #161f30 0%, #0d131f 100%);
-  border: 1px solid rgba(100, 116, 139, 0.45);
+  background: linear-gradient(180deg, #172134 0%, #0b111d 100%);
+  border: 1px solid rgba(114, 136, 173, 0.48);
   border-radius: 18px;
   padding: 16px;
-  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.72);
+  box-shadow:
+    0 26px 64px rgba(0, 0, 0, 0.78),
+    inset 0 1px 0 rgba(255, 255, 255, 0.1);
   color: #f3f6fb;
   display: flex;
   flex-direction: column;
   gap: 12px;
 }
 
-/* ---------- Skill Picker Modal ---------- */
+.df-picker-panel {
+  animation: dfPickerPop 0.24s cubic-bezier(0.34, 1.45, 0.64, 1) both;
+}
+
+/* ---------------- Skill Picker Modal (High-Impact Juicy Cards) ---------------- */
 .df-picker-head {
   text-align: center;
   display: flex;
@@ -603,15 +707,16 @@
 .df-picker-level-pill {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   padding: 3px 12px;
   border-radius: 999px;
-  background: linear-gradient(90deg, rgba(56, 189, 248, 0.24), rgba(250, 204, 21, 0.22));
-  border: 1px solid rgba(250, 204, 21, 0.65);
+  background: linear-gradient(90deg, rgba(56, 189, 248, 0.25), rgba(250, 204, 21, 0.26));
+  border: 1px solid rgba(250, 204, 21, 0.72);
   color: #fef08a;
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 900;
   letter-spacing: 0.6px;
+  box-shadow: 0 0 14px rgba(250, 204, 21, 0.25);
 }
 
 .df-picker-title {
@@ -624,7 +729,7 @@
 
 .df-picker-sub {
   margin: 0;
-  font-size: 12px;
+  font-size: 11.5px;
   color: #94a3b8;
 }
 
@@ -637,19 +742,20 @@
 .df-offer-card {
   position: relative;
   width: 100%;
-  min-height: 98px;
+  min-height: 102px;
   text-align: left;
   border-radius: 14px;
-  padding: 12px 13px;
+  padding: 13px 13px 11px;
   border: 1.5px solid rgba(148, 163, 184, 0.35);
-  background: linear-gradient(135deg, rgba(26, 36, 56, 0.96) 0%, rgba(15, 22, 36, 0.98) 100%);
+  background: linear-gradient(145deg, rgba(26, 37, 58, 0.96) 0%, rgba(13, 19, 32, 0.98) 100%);
   color: #f8fafc;
   cursor: pointer;
   overflow: hidden;
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  transition: transform 0.12s ease, box-shadow 0.15s ease, border-color 0.15s ease;
+  gap: 7px;
+  animation: dfCardEnter 0.26s cubic-bezier(0.22, 1, 0.36, 1) both;
+  transition: transform 0.1s ease, box-shadow 0.14s ease, border-color 0.14s ease;
 }
 
 .df-offer-card:hover {
@@ -657,29 +763,60 @@
 }
 
 .df-offer-card:active {
-  transform: scale(0.98);
+  transform: scale(0.97);
+}
+
+/* Top Quality-Colored Metallic Trim Strip */
+.df-offer-trim {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 3.5px;
+  z-index: 2;
+}
+
+.df-offer-trim.rarity-green {
+  background: linear-gradient(90deg, #16a34a, #4ade80, #16a34a);
+}
+
+.df-offer-trim.rarity-blue {
+  background: linear-gradient(90deg, #0284c7, #38bdf8, #0284c7);
+}
+
+.df-offer-trim.rarity-purple {
+  background: linear-gradient(90deg, #7c3aed, #c084fc, #7c3aed);
+}
+
+.df-offer-trim.rarity-gold {
+  height: 4px;
+  background: linear-gradient(90deg, #f59e0b, #fef08a, #f97316, #fde047);
+  background-size: 200% 100%;
+  animation: dfGoldBorderFlow 2.2s linear infinite;
 }
 
 .df-offer-card.rarity-green {
-  border-color: rgba(74, 222, 128, 0.65);
-  box-shadow: 0 0 14px rgba(74, 222, 128, 0.16), inset 0 0 18px rgba(74, 222, 128, 0.08);
+  border-color: rgba(74, 222, 128, 0.68);
+  box-shadow: 0 4px 16px rgba(74, 222, 128, 0.16), inset 0 0 20px rgba(74, 222, 128, 0.08);
 }
 
 .df-offer-card.rarity-blue {
-  border-color: rgba(56, 189, 248, 0.72);
-  box-shadow: 0 0 16px rgba(56, 189, 248, 0.2), inset 0 0 20px rgba(56, 189, 248, 0.09);
+  border-color: rgba(56, 189, 248, 0.75);
+  box-shadow: 0 4px 18px rgba(56, 189, 248, 0.22), inset 0 0 22px rgba(56, 189, 248, 0.09);
 }
 
 .df-offer-card.rarity-purple {
-  border-color: rgba(192, 132, 252, 0.8);
-  box-shadow: 0 0 18px rgba(192, 132, 252, 0.26), inset 0 0 22px rgba(192, 132, 252, 0.11);
+  border-color: rgba(192, 132, 252, 0.82);
+  box-shadow: 0 4px 20px rgba(192, 132, 252, 0.28), inset 0 0 24px rgba(192, 132, 252, 0.12);
 }
 
 .df-offer-card.rarity-gold {
   border: 2px solid #facc15;
-  background: linear-gradient(135deg, rgba(64, 44, 12, 0.96) 0%, rgba(30, 22, 10, 0.98) 55%, rgba(56, 34, 8, 0.96) 100%);
-  box-shadow: 0 0 26px rgba(250, 204, 21, 0.45), inset 0 0 24px rgba(250, 204, 21, 0.18);
-  animation: dfSynergyBreath 1.8s ease-in-out infinite;
+  background: linear-gradient(135deg, rgba(66, 44, 10, 0.98) 0%, rgba(28, 20, 9, 0.98) 54%, rgba(60, 35, 7, 0.98) 100%);
+  box-shadow:
+    0 0 28px rgba(250, 204, 21, 0.5),
+    inset 0 0 28px rgba(250, 204, 21, 0.2);
+  animation: dfCardEnter 0.26s cubic-bezier(0.22, 1, 0.36, 1) both, dfSynergyBreath 1.8s ease-in-out infinite;
 }
 
 .df-offer-card.rarity-gold::after {
@@ -688,28 +825,31 @@
   inset: -40% -20%;
   background: linear-gradient(
     115deg,
-    transparent 35%,
-    rgba(254, 240, 138, 0.26) 50%,
-    transparent 65%
+    transparent 34%,
+    rgba(254, 240, 138, 0.32) 50%,
+    transparent 66%
   );
-  transform: translateX(-120%);
-  animation: dfShimmerSweep 2.4s ease-in-out infinite;
+  transform: translateX(-125%);
+  animation: dfShimmerSweep 2.2s ease-in-out infinite;
   pointer-events: none;
 }
 
 .df-synergy-corner-ribbon {
   position: absolute;
-  top: 0;
+  top: 4px;
   right: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
   padding: 3px 10px 4px 12px;
-  border-bottom-left-radius: 12px;
-  background: linear-gradient(90deg, #f59e0b, #facc15);
+  border-bottom-left-radius: 11px;
+  background: linear-gradient(90deg, #f59e0b, #fde047);
   color: #1c1002;
-  font-size: 10.5px;
+  font-size: 10px;
   font-weight: 900;
   letter-spacing: 0.5px;
-  box-shadow: 0 2px 10px rgba(250, 204, 21, 0.6);
-  z-index: 2;
+  box-shadow: 0 2px 12px rgba(250, 204, 21, 0.65);
+  z-index: 3;
 }
 
 .df-offer-top {
@@ -724,31 +864,40 @@
 .df-offer-title-row {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 10px;
   min-width: 0;
+  width: 100%;
 }
 
 .df-offer-icon {
-  width: 30px;
-  height: 30px;
-  border-radius: 8px;
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-size: 15px;
   flex-shrink: 0;
+}
+
+.df-offer-title-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
 }
 
 .df-offer-name {
   font-size: 15.5px;
   font-weight: 900;
   color: #ffffff;
-  line-height: 1.2;
+  line-height: 1.15;
+  padding-right: 68px;
 }
 
 .df-offer-card.rarity-gold .df-offer-name {
   color: #fef08a;
-  text-shadow: 0 0 10px rgba(250, 204, 21, 0.6);
+  text-shadow: 0 0 12px rgba(250, 204, 21, 0.65);
 }
 
 .df-offer-meta-row {
@@ -764,20 +913,20 @@
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  padding: 2px 7px;
+  padding: 1.5px 7px;
   border-radius: 999px;
-  font-size: 10.5px;
+  font-size: 10px;
   font-weight: 800;
   border: 1px solid transparent;
 }
 
 .df-stack-pill {
-  padding: 2px 7px;
+  padding: 1.5px 7px;
   border-radius: 6px;
-  background: rgba(15, 23, 42, 0.85);
-  border: 1px solid rgba(148, 163, 184, 0.35);
+  background: rgba(11, 17, 30, 0.88);
+  border: 1px solid rgba(148, 163, 184, 0.36);
   color: #cbd5e1;
-  font-size: 10.5px;
+  font-size: 10px;
   font-weight: 800;
   font-variant-numeric: tabular-nums;
 }
@@ -795,49 +944,98 @@
   color: #fef3c7;
 }
 
+/* Dual-Prerequisite Synergy Activation Chain */
 .df-offer-prereqs {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   flex-wrap: wrap;
-  gap: 4px;
-  font-size: 10.5px;
-  color: #fde68a;
+  gap: 5px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  background: rgba(250, 204, 21, 0.1);
+  border: 1px solid rgba(250, 204, 21, 0.42);
   position: relative;
   z-index: 1;
+}
+
+.df-prereq-kicker {
+  font-size: 9.5px;
+  font-weight: 900;
+  color: #fde047;
+  letter-spacing: 0.4px;
+}
+
+.df-prereq-chain {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.df-prereq-chain-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.df-prereq-plus {
+  font-size: 11px;
+  font-weight: 900;
+  color: #facc15;
+}
+
+.df-prereq-node {
+  padding: 1.5px 6px;
+  border-radius: 5px;
+  background: rgba(15, 23, 42, 0.9);
+  border: 1px solid rgba(250, 204, 21, 0.55);
+  color: #fef9c3;
+  font-size: 10px;
+  font-weight: 800;
+}
+
+.df-prereq-arrow {
+  font-size: 10px;
+  font-weight: 900;
+  color: #fb923c;
 }
 
 .df-picker-reroll-btn {
   width: 100%;
   padding: 11px 14px;
-  border-radius: 12px;
-  border: 1px solid rgba(56, 189, 248, 0.55);
-  background: rgba(14, 165, 233, 0.16);
-  color: #bae6fd;
-  font-size: 13.5px;
-  font-weight: 800;
+  border-radius: 11px;
+  border: 1px solid rgba(56, 189, 248, 0.62);
+  background: linear-gradient(180deg, rgba(14, 165, 233, 0.28) 0%, rgba(12, 74, 110, 0.52) 100%);
+  color: #e0f2fe;
+  font-size: 13px;
+  font-weight: 900;
   cursor: pointer;
-  transition: transform 0.1s ease, opacity 0.15s ease;
+  box-shadow: 0 3px 0 #082f49;
+  transition: transform 0.08s ease, opacity 0.15s ease;
 }
 
 .df-picker-reroll-btn:active:not(:disabled) {
-  transform: scale(0.98);
+  transform: translateY(2px);
+  box-shadow: 0 1px 0 #082f49;
 }
 
 .df-picker-reroll-btn:disabled {
   opacity: 0.42;
   cursor: not-allowed;
+  box-shadow: none;
   border-color: rgba(100, 116, 139, 0.35);
   background: rgba(30, 41, 59, 0.5);
   color: #94a3b8;
 }
 
-/* ---------- Pause Modal ---------- */
+/* ---------------- Pause Modal ---------------- */
 .df-pause-title {
   margin: 0;
   font-size: 20px;
   font-weight: 900;
   text-align: center;
-  letter-spacing: 1px;
+  letter-spacing: 1.5px;
 }
 
 .df-pause-stats {
@@ -847,8 +1045,8 @@
 }
 
 .df-stat-box {
-  background: rgba(15, 23, 42, 0.78);
-  border: 1px solid rgba(71, 85, 105, 0.45);
+  background: linear-gradient(180deg, rgba(22, 32, 52, 0.88), rgba(12, 18, 30, 0.94));
+  border: 1px solid rgba(71, 85, 105, 0.48);
   border-radius: 10px;
   padding: 7px 6px;
   text-align: center;
@@ -857,6 +1055,7 @@
 .df-stat-box-label {
   font-size: 10px;
   color: #94a3b8;
+  font-weight: 700;
 }
 
 .df-stat-box-val {
@@ -882,8 +1081,8 @@
   overflow-y: auto;
   padding: 8px;
   border-radius: 10px;
-  background: rgba(9, 13, 22, 0.72);
-  border: 1px solid rgba(71, 85, 105, 0.35);
+  background: rgba(9, 13, 22, 0.78);
+  border: 1px solid rgba(71, 85, 105, 0.38);
 }
 
 .df-picked-chip {
@@ -923,55 +1122,95 @@
   color: #bbf7d0;
 }
 
-/* ---------- Run Result Modal ---------- */
+/* ---------------- Run Result Modal ---------------- */
+.df-result-panel {
+  animation: dfPickerPop 0.25s cubic-bezier(0.34, 1.4, 0.64, 1) both;
+}
+
 .df-result-header {
+  position: relative;
   text-align: center;
-  padding: 6px 0 2px;
+  padding: 14px 10px 12px;
+  border-radius: 13px;
+  overflow: hidden;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+}
+
+.df-result-header.is-victory {
+  background:
+    radial-gradient(circle at 50% 0%, rgba(250, 204, 21, 0.34) 0%, rgba(249, 115, 22, 0.16) 45%, rgba(16, 22, 36, 0.92) 85%);
+  border-color: rgba(250, 204, 21, 0.58);
+  box-shadow: inset 0 1px 0 rgba(254, 240, 138, 0.35);
+}
+
+.df-result-header.is-defeat {
+  background:
+    radial-gradient(circle at 50% 0%, rgba(239, 68, 68, 0.32) 0%, rgba(127, 29, 29, 0.18) 45%, rgba(16, 14, 22, 0.94) 85%);
+  border-color: rgba(239, 68, 68, 0.58);
+}
+
+.df-result-kicker {
+  font-size: 9.5px;
+  font-weight: 900;
+  letter-spacing: 3px;
+  color: #94a3b8;
+  margin-bottom: 3px;
+}
+
+.df-result-header.is-victory .df-result-kicker {
+  color: #fde68a;
+}
+
+.df-result-header.is-defeat .df-result-kicker {
+  color: #fca5a5;
 }
 
 .df-result-title {
   margin: 0;
-  font-size: 26px;
+  font-size: 27px;
   font-weight: 900;
   letter-spacing: 2px;
 }
 
 .df-result-title.is-victory {
-  background: linear-gradient(180deg, #fef9c3 0%, #facc15 48%, #f97316 100%);
+  background: linear-gradient(180deg, #fffbeb 0%, #fde047 48%, #f97316 100%);
   -webkit-background-clip: text;
   -webkit-text-fill-color: transparent;
+  filter: drop-shadow(0 3px 12px rgba(250, 204, 21, 0.35));
 }
 
 .df-result-title.is-defeat {
-  background: linear-gradient(180deg, #fecaca 0%, #ef4444 100%);
+  background: linear-gradient(180deg, #fee2e2 0%, #ef4444 100%);
   -webkit-background-clip: text;
   -webkit-text-fill-color: transparent;
 }
 
 .df-result-sub {
   margin: 4px 0 0;
-  font-size: 12.5px;
-  color: #94a3b8;
+  font-size: 12px;
+  font-weight: 700;
+  color: #cbd5e1;
 }
 
 .df-stars-row {
   display: flex;
-  align-items: center;
+  align-items: flex-end;
   justify-content: center;
   gap: 10px;
-  margin-top: 8px;
+  margin-top: 10px;
 }
 
 .df-star-item {
-  font-size: 30px;
-  line-height: 1;
-  color: rgba(100, 116, 139, 0.35);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0.45;
 }
 
 .df-star-item.is-lit {
-  color: #facc15;
-  text-shadow: 0 0 16px rgba(250, 204, 21, 0.85);
-  animation: dfStarPop 0.45s cubic-bezier(0.34, 1.56, 0.64, 1) both;
+  opacity: 1;
+  filter: drop-shadow(0 0 12px rgba(250, 204, 21, 0.85));
+  animation: dfStarPop 0.48s cubic-bezier(0.34, 1.56, 0.64, 1) both;
 }
 
 .df-records-row {
@@ -987,16 +1226,16 @@
   gap: 4px;
   padding: 3px 9px;
   border-radius: 999px;
-  background: linear-gradient(90deg, rgba(250, 204, 21, 0.22), rgba(249, 115, 22, 0.22));
-  border: 1px solid rgba(250, 204, 21, 0.78);
+  background: linear-gradient(90deg, rgba(250, 204, 21, 0.24), rgba(249, 115, 22, 0.22));
+  border: 1px solid rgba(250, 204, 21, 0.8);
   color: #fef08a;
   font-size: 11px;
-  font-weight: 800;
+  font-weight: 900;
 }
 
 .df-rewards-box {
-  background: rgba(15, 23, 42, 0.82);
-  border: 1px solid rgba(71, 85, 105, 0.48);
+  background: linear-gradient(180deg, rgba(18, 26, 42, 0.92), rgba(11, 17, 29, 0.96));
+  border: 1px solid rgba(71, 85, 105, 0.52);
   border-radius: 12px;
   padding: 10px;
   display: flex;
@@ -1009,14 +1248,14 @@
   align-items: center;
   justify-content: space-between;
   font-size: 12px;
-  font-weight: 800;
-  color: #cbd5e1;
+  font-weight: 900;
+  color: #e2e8f0;
 }
 
 .df-first-clear-pill {
-  padding: 2px 7px;
+  padding: 2px 8px;
   border-radius: 999px;
-  background: linear-gradient(90deg, #ff6b2b, #f59e0b);
+  background: linear-gradient(90deg, #ff6b2b, #facc15);
   color: #1a0d04;
   font-size: 10px;
   font-weight: 900;
@@ -1029,18 +1268,24 @@
 }
 
 .df-reward-chip {
-  background: rgba(24, 34, 54, 0.9);
-  border: 1px solid rgba(100, 116, 139, 0.35);
-  border-radius: 8px;
-  padding: 6px;
+  background: linear-gradient(180deg, rgba(27, 38, 60, 0.92), rgba(14, 21, 36, 0.96));
+  border: 1px solid rgba(100, 116, 139, 0.38);
+  border-radius: 9px;
+  padding: 7px 6px;
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 2px;
 }
 
+.df-reward-chip-icon {
+  display: inline-flex;
+  margin-bottom: 1px;
+}
+
 .df-reward-chip-label {
-  font-size: 10px;
+  font-size: 9.5px;
+  font-weight: 700;
   color: #94a3b8;
 }
 
@@ -1057,29 +1302,29 @@
   gap: 8px;
   padding: 8px 10px;
   border-radius: 10px;
-  background: linear-gradient(90deg, rgba(250, 204, 21, 0.2), rgba(255, 107, 43, 0.18));
-  border: 1px solid rgba(250, 204, 21, 0.78);
+  background: linear-gradient(90deg, rgba(250, 204, 21, 0.24), rgba(255, 107, 43, 0.2));
+  border: 1px solid rgba(250, 204, 21, 0.8);
   color: #fef08a;
   font-size: 12px;
-  font-weight: 800;
+  font-weight: 900;
 }
 
 /* Damage Breakdown Bar Chart */
 .df-dmg-box {
-  background: rgba(15, 23, 42, 0.82);
-  border: 1px solid rgba(71, 85, 105, 0.45);
+  background: linear-gradient(180deg, rgba(18, 26, 42, 0.92), rgba(11, 17, 29, 0.96));
+  border: 1px solid rgba(71, 85, 105, 0.5);
   border-radius: 12px;
   padding: 10px;
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 8px;
 }
 
 .df-dmg-title {
   margin: 0;
   font-size: 12px;
-  font-weight: 800;
-  color: #cbd5e1;
+  font-weight: 900;
+  color: #e2e8f0;
   display: flex;
   justify-content: space-between;
 }
@@ -1087,7 +1332,7 @@
 .df-dmg-list {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 7px;
 }
 
 .df-dmg-row {
@@ -1106,21 +1351,22 @@
 .df-dmg-source-name {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  font-weight: 700;
-  color: #e2e8f0;
+  gap: 5px;
+  font-weight: 800;
+  color: #f1f5f9;
 }
 
 .df-dmg-source-val {
   font-variant-numeric: tabular-nums;
   color: #cbd5e1;
-  font-weight: 700;
+  font-weight: 800;
 }
 
 .df-dmg-bar-track {
   height: 7px;
   border-radius: 999px;
-  background: rgba(30, 41, 59, 0.9);
+  background: rgba(15, 23, 42, 0.95);
+  border: 1px solid rgba(51, 65, 85, 0.6);
   overflow: hidden;
 }
 
@@ -1130,7 +1376,7 @@
   transition: width 0.35s ease-out;
 }
 
-/* Action Buttons inside Battle Modals */
+/* Heavy 3D Action Buttons inside Battle Modals */
 .df-modal-actions {
   display: flex;
   flex-direction: column;
@@ -1149,43 +1395,57 @@
   border-radius: 11px;
   padding: 11px 12px;
   font-size: 14px;
-  font-weight: 800;
+  font-weight: 900;
   cursor: pointer;
-  transition: transform 0.1s ease, filter 0.15s ease;
+  transition: transform 0.08s ease, box-shadow 0.08s ease;
 }
 
 .df-modal-btn:active {
-  transform: scale(0.97);
+  transform: translateY(2px);
 }
 
 .df-modal-btn.is-primary {
-  background: linear-gradient(90deg, #ff6b2b, #f59e0b);
-  color: #160c04;
-  box-shadow: 0 6px 18px rgba(255, 107, 43, 0.35);
+  border: 1px solid rgba(254, 240, 138, 0.55);
+  background: linear-gradient(180deg, #ff993b 0%, #ff6b2b 50%, #e04d0e 100%);
+  color: #180a02;
+  box-shadow:
+    0 4px 0 #9a3412,
+    0 8px 20px rgba(255, 107, 43, 0.4),
+    inset 0 1px 0 rgba(255, 248, 225, 0.65);
+}
+
+.df-modal-btn.is-primary:active {
+  box-shadow: 0 1px 0 #9a3412;
 }
 
 .df-modal-btn.is-secondary {
-  background: rgba(30, 41, 59, 0.92);
+  background: linear-gradient(180deg, #24334c 0%, #162033 100%);
   border: 1px solid rgba(100, 116, 139, 0.5);
   color: #f1f5f9;
+  box-shadow: 0 3px 0 #0b111d;
+}
+
+.df-modal-btn.is-secondary:active {
+  box-shadow: 0 1px 0 #0b111d;
 }
 
 .df-modal-btn.is-danger {
-  background: rgba(127, 29, 29, 0.72);
-  border: 1px solid rgba(248, 113, 113, 0.55);
-  color: #fecaca;
+  background: linear-gradient(180deg, rgba(185, 28, 28, 0.78), rgba(127, 29, 29, 0.85));
+  border: 1px solid rgba(248, 113, 113, 0.6);
+  color: #fee2e2;
+  box-shadow: 0 3px 0 #450a0a;
 }
 
-/* ---------- Keyframes ---------- */
+/* ---------------- Keyframes ---------------- */
 @keyframes dfPulseGlow {
   0%,
   100% {
-    opacity: 0.78;
+    opacity: 0.8;
     transform: scale(1);
   }
   50% {
     opacity: 1;
-    transform: scale(1.03);
+    transform: scale(1.04);
   }
 }
 
@@ -1195,17 +1455,26 @@
     box-shadow: 0 0 6px rgba(239, 68, 68, 0.45);
   }
   50% {
-    box-shadow: 0 0 16px rgba(239, 68, 68, 0.9);
+    box-shadow: 0 0 18px rgba(239, 68, 68, 0.95);
   }
 }
 
 @keyframes dfSynergyBreath {
   0%,
   100% {
-    box-shadow: 0 0 18px rgba(250, 204, 21, 0.36), inset 0 0 18px rgba(250, 204, 21, 0.14);
+    box-shadow: 0 0 20px rgba(250, 204, 21, 0.42), inset 0 0 20px rgba(250, 204, 21, 0.16);
   }
   50% {
-    box-shadow: 0 0 32px rgba(250, 204, 21, 0.72), inset 0 0 28px rgba(250, 204, 21, 0.28);
+    box-shadow: 0 0 36px rgba(250, 204, 21, 0.78), inset 0 0 30px rgba(250, 204, 21, 0.3);
+  }
+}
+
+@keyframes dfGoldBorderFlow {
+  0% {
+    background-position: 0% 50%;
+  }
+  100% {
+    background-position: 200% 50%;
   }
 }
 
@@ -1224,7 +1493,7 @@
     background-position: 0 0;
   }
   to {
-    background-position: 34px 0;
+    background-position: 28px 0;
   }
 }
 
@@ -1256,10 +1525,32 @@
   }
 }
 
+@keyframes dfPickerPop {
+  0% {
+    opacity: 0;
+    transform: scale(0.9) translateY(12px);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes dfCardEnter {
+  0% {
+    opacity: 0;
+    transform: translateY(12px) scale(0.96);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
 @keyframes dfStarPop {
   0% {
     opacity: 0;
-    transform: scale(0.3) rotate(-25deg);
+    transform: scale(0.25) rotate(-28deg);
   }
   100% {
     opacity: 1;

@@ -1,10 +1,15 @@
-import type { BossId, GunSkinId, MonsterId } from '../data';
+import type { BossId, CoreId, GunSkinId, MonsterId } from '../data';
 
 export const ATLAS_JSON_URL = '/assets/battle-atlas.json';
 export const ATLAS_WEBP_URL = '/assets/battle-atlas.webp';
+export const HERO_BANNER_URL = '/assets/hero-banner.webp';
 
 export function chapterBgUrl(chapterId: 1 | 2 | 3 | 4): string {
   return `/assets/bg-ch${chapterId}.webp`;
+}
+
+export function portraitUrl(id: string): string {
+  return `/assets/portraits/${id}.webp`;
 }
 
 export const MONSTER_IDS: readonly MonsterId[] = [
@@ -34,6 +39,25 @@ export const GUN_SKIN_IDS: readonly GunSkinId[] = [
   'frostfire_twin',
 ];
 
+export const HERO_SKIN_FRAMES = [
+  'hero_standard_rifle',
+  'hero_twin_gatling',
+  'hero_pulse_carbine',
+  'hero_frostfire_twin',
+] as const;
+
+export const CORE_PET_IDS: readonly CoreId[] = [
+  'core_thermo',
+  'core_cryo',
+  'core_emp',
+  'core_bastion',
+];
+
+export const PORTRAIT_IDS: readonly string[] = [
+  ...HERO_SKIN_FRAMES,
+  ...CORE_PET_IDS,
+];
+
 export const WALL_STATE_FRAMES = ['wall_ok', 'wall_damaged', 'wall_critical'] as const;
 export const ARC_FRAMES = ['arc_0', 'arc_1', 'arc_2'] as const;
 export const LAVA_ORB_FRAMES = ['lava_orb_0', 'lava_orb_1'] as const;
@@ -43,6 +67,8 @@ export const MUZZLE_FLASH_FRAMES = ['muzzle_flash_0', 'muzzle_flash_1'] as const
 export const REQUIRED_STATIC_FRAMES = [
   'turret_base',
   ...GUN_SKIN_IDS.map((s) => `gun_${s}`),
+  ...HERO_SKIN_FRAMES,
+  ...CORE_PET_IDS,
   ...MUZZLE_FLASH_FRAMES,
   ...WALL_STATE_FRAMES,
   ...ARC_FRAMES,
@@ -80,10 +106,14 @@ export const REQUIRED_STATIC_FRAMES = [
   'fx_burn',
   'fx_shock',
   'fx_boss_shield',
+  'fx_glow_soft',
   'shadow_ellipse',
   'focus_reticle',
   'fx_ring_shockwave',
   'fx_explosion_glow',
+  'fx_decal_scorch',
+  'fx_decal_frost',
+  'fx_shell_casing',
   'fx_particle_ember',
   'fx_particle_shard',
   'fx_particle_spark',
@@ -97,4 +127,4 @@ export const ALL_REQUIRED_ATLAS_FRAMES: readonly string[] = [
   ...REQUIRED_STATIC_FRAMES,
 ];
 
-export const L1_ATLAS_BUDGET_BYTES = Math.floor(1.4 * 1024 * 1024);
+export const L1_ATLAS_BUDGET_BYTES = Math.floor(1.35 * 1024 * 1024);

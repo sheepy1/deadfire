@@ -86,7 +86,7 @@ export const STAGES: readonly StageDef[] = [
       { id: 'runner', weight: 30 },
     ],
     firstClearReward: { diamond: 120, radiantKeys: 2, blueprints: 13, gold: 600 },
-    milestoneNote: '纯爽教学：行尸 + 猎犬',
+    milestoneNote: '前哨遇袭：废土行尸与疾走猎犬来袭',
   },
   {
     id: 2,

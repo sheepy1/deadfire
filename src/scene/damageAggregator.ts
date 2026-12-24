@@ -39,18 +39,18 @@ export interface DamageStyleSpec {
 }
 
 export const DAMAGE_STYLE_MAP: Readonly<Record<DamagePopupKind, DamageStyleSpec>> = {
-  normal: { tint: 0xf8fafc, baseScale: 0.84, popScale: 1.08, risePx: 34, lifeMs: 620 },
-  crit: { tint: 0xfde047, baseScale: 1.08, popScale: 1.48, risePx: 46, lifeMs: 760 },
-  fire: { tint: 0xfb923c, baseScale: 0.9, popScale: 1.18, risePx: 38, lifeMs: 660 },
-  ice: { tint: 0x38bdf8, baseScale: 0.9, popScale: 1.16, risePx: 36, lifeMs: 660 },
-  electric: { tint: 0xc084fc, baseScale: 0.92, popScale: 1.2, risePx: 40, lifeMs: 660 },
-  energy: { tint: 0xf472b6, baseScale: 0.92, popScale: 1.2, risePx: 38, lifeMs: 660 },
-  wind: { tint: 0x34d399, baseScale: 0.88, popScale: 1.14, risePx: 38, lifeMs: 640 },
-  ordnance: { tint: 0xfbbf24, baseScale: 0.94, popScale: 1.24, risePx: 42, lifeMs: 680 },
-  execute: { tint: 0xef4444, baseScale: 1.15, popScale: 1.56, risePx: 54, lifeMs: 840 },
-  teleport: { tint: 0xa78bfa, baseScale: 0.96, popScale: 1.28, risePx: 48, lifeMs: 740 },
-  blocked: { tint: 0x94a3b8, baseScale: 0.82, popScale: 1.04, risePx: 30, lifeMs: 560 },
-  immune: { tint: 0x94a3b8, baseScale: 0.82, popScale: 1.04, risePx: 30, lifeMs: 560 },
+  normal: { tint: 0xf8fafc, baseScale: 0.72, popScale: 0.94, risePx: 32, lifeMs: 560 },
+  crit: { tint: 0xfde047, baseScale: 1.04, popScale: 1.46, risePx: 46, lifeMs: 740 },
+  fire: { tint: 0xfb923c, baseScale: 0.78, popScale: 1.04, risePx: 36, lifeMs: 620 },
+  ice: { tint: 0x38bdf8, baseScale: 0.78, popScale: 1.02, risePx: 34, lifeMs: 620 },
+  electric: { tint: 0xc084fc, baseScale: 0.8, popScale: 1.06, risePx: 38, lifeMs: 620 },
+  energy: { tint: 0xf472b6, baseScale: 0.8, popScale: 1.06, risePx: 36, lifeMs: 620 },
+  wind: { tint: 0x34d399, baseScale: 0.76, popScale: 1.0, risePx: 36, lifeMs: 600 },
+  ordnance: { tint: 0xfbbf24, baseScale: 0.84, popScale: 1.12, risePx: 40, lifeMs: 640 },
+  execute: { tint: 0xef4444, baseScale: 1.12, popScale: 1.54, risePx: 54, lifeMs: 820 },
+  teleport: { tint: 0xa78bfa, baseScale: 0.9, popScale: 1.2, risePx: 46, lifeMs: 700 },
+  blocked: { tint: 0x94a3b8, baseScale: 0.74, popScale: 0.96, risePx: 28, lifeMs: 520 },
+  immune: { tint: 0x94a3b8, baseScale: 0.74, popScale: 0.96, risePx: 28, lifeMs: 520 },
 };
 
 export function formatDamageNumber(amount: number): string {

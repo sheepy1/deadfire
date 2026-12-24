@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { mkdir, stat, writeFile } from 'node:fs/promises';
+import { mkdir, stat, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -9,28 +9,36 @@ const execFileAsync = promisify(execFile);
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, '..');
+const SRC_DIR = path.join(ROOT_DIR, 'assets-src');
 const OUT_DIR = path.join(ROOT_DIR, 'public', 'assets');
+const PORTRAITS_DIR = path.join(OUT_DIR, 'portraits');
+
+const FFMPEG = '/opt/homebrew/bin/ffmpeg';
+const FFPROBE = '/opt/homebrew/bin/ffprobe';
+const CWEBP = '/opt/homebrew/bin/cwebp';
+const RSVG = '/opt/homebrew/bin/rsvg-convert';
 
 const ATLAS_SIZE = 2048;
 const PACK_PADDING = 2;
-const L1_BUDGET_BYTES = Math.floor(1.4 * 1024 * 1024); // 1.4 MB hard ceiling
+const L1_BUDGET_BYTES = Math.floor(1.35 * 1024 * 1024); // 1.35 MB hard ceiling
 
-interface SpriteSpec {
-  name: string;
-  w: number;
-  h: number;
-  svg: string;
-  anchor?: { x: number; y: number };
-}
-
-interface DecodedImage {
+interface RgbaImage {
   w: number;
   h: number;
   data: Uint8Array;
 }
 
+interface AtlasEntrySpec {
+  name: string;
+  w: number;
+  h: number;
+  anchor?: { x: number; y: number };
+  image?: RgbaImage;
+  svg?: string;
+}
+
 interface PackedRect {
-  spec: SpriteSpec;
+  spec: AtlasEntrySpec;
   x: number;
   y: number;
   w: number;
@@ -71,7 +79,7 @@ function paethPredictor(a: number, b: number, c: number): number {
   return c;
 }
 
-function decodePngRgba(png: Buffer): DecodedImage {
+function decodePngRgba(png: Buffer): RgbaImage {
   if (
     png.length < 33 ||
     png[0] !== 0x89 ||
@@ -177,8 +185,8 @@ function encodePngRgba(w: number, h: number, rgba: Uint8Array): Buffer {
   const ihdr = Buffer.alloc(13);
   ihdr.writeUInt32BE(w, 0);
   ihdr.writeUInt32BE(h, 4);
-  ihdr[8] = 8; // bit depth
-  ihdr[9] = 6; // RGBA
+  ihdr[8] = 8;
+  ihdr[9] = 6;
   ihdr[10] = 0;
   ihdr[11] = 0;
   ihdr[12] = 0;
@@ -187,7 +195,7 @@ function encodePngRgba(w: number, h: number, rgba: Uint8Array): Buffer {
   const raw = Buffer.allocUnsafe(h * (stride + 1));
   for (let y = 0; y < h; y++) {
     const dst = y * (stride + 1);
-    raw[dst] = 1; // Sub filter for good compression speed/ratio
+    raw[dst] = 1;
     const src = y * stride;
     for (let i = 0; i < stride; i++) {
       const cur = rgba[src + i]!;
@@ -205,13 +213,75 @@ function encodePngRgba(w: number, h: number, rgba: Uint8Array): Buffer {
 }
 
 // ============================================================================
-// rsvg-convert & cwebp Runners
+// External Tool Runners (ffprobe / ffmpeg / rsvg-convert / cwebp)
 // ============================================================================
+
+async function probeImageSize(filePath: string): Promise<{ w: number; h: number }> {
+  const { stdout } = await execFileAsync(FFPROBE, [
+    '-v',
+    'error',
+    '-select_streams',
+    'v:0',
+    '-show_entries',
+    'stream=width,height',
+    '-of',
+    'csv=s=x:p=0',
+    filePath,
+  ]);
+  const [ws, hs] = stdout.trim().split('x');
+  const w = Number(ws);
+  const h = Number(hs);
+  if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) {
+    throw new Error(`ffprobe returned invalid size for ${filePath}: ${stdout}`);
+  }
+  return { w, h };
+}
+
+async function decodeImageViaFfmpeg(filePath: string): Promise<RgbaImage> {
+  const { w, h } = await probeImageSize(filePath);
+  const { stdout } = await execFileAsync(
+    FFMPEG,
+    ['-v', 'error', '-i', filePath, '-f', 'rawvideo', '-pix_fmt', 'rgba', 'pipe:1'],
+    { encoding: 'buffer', maxBuffer: 64 * 1024 * 1024 },
+  );
+  const expected = w * h * 4;
+  if (stdout.length < expected) {
+    throw new Error(`ffmpeg decode truncated for ${filePath}: got ${stdout.length}, expected ${expected}`);
+  }
+  return { w, h, data: new Uint8Array(stdout.buffer, stdout.byteOffset, expected) };
+}
+
+async function scaleJpgToWebp(
+  srcPath: string,
+  outPath: string,
+  w: number,
+  h: number,
+  quality = 82,
+): Promise<void> {
+  const tmpPng = `${outPath}.tmp.png`;
+  try {
+    await execFileAsync(FFMPEG, [
+      '-v',
+      'error',
+      '-y',
+      '-i',
+      srcPath,
+      '-vf',
+      `scale=${w}:${h}:force_original_aspect_ratio=increase:flags=lanczos,crop=${w}:${h}`,
+      '-frames:v',
+      '1',
+      tmpPng,
+    ]);
+    await execFileAsync(CWEBP, ['-quiet', '-q', String(quality), '-m', '6', tmpPng, '-o', outPath]);
+  } finally {
+    await unlink(tmpPng).catch(() => {});
+  }
+}
 
 async function renderSvgToPng(svg: string, w: number, h: number): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const child = execFile(
-      '/opt/homebrew/bin/rsvg-convert',
+      RSVG,
       ['-w', String(w), '-h', String(h), '-f', 'png'],
       { encoding: 'buffer', maxBuffer: 32 * 1024 * 1024 },
       (err, stdout, stderr) => {
@@ -229,13 +299,13 @@ async function renderSvgToPng(svg: string, w: number, h: number): Promise<Buffer
 async function encodeWebpFromPngBuffer(
   pngBuffer: Buffer,
   outPath: string,
-  quality = 86,
-  alphaQuality = 94,
+  quality = 84,
+  alphaQuality = 95,
 ): Promise<void> {
   const tmpPng = `${outPath}.tmp.png`;
   await writeFile(tmpPng, pngBuffer);
   try {
-    await execFileAsync('/opt/homebrew/bin/cwebp', [
+    await execFileAsync(CWEBP, [
       '-quiet',
       '-q',
       String(quality),
@@ -248,9 +318,18 @@ async function encodeWebpFromPngBuffer(
       outPath,
     ]);
   } finally {
-    const { unlink } = await import('node:fs/promises');
     await unlink(tmpPng).catch(() => {});
   }
+}
+
+async function encodeWebpFromRgba(
+  img: RgbaImage,
+  outPath: string,
+  quality = 84,
+  alphaQuality = 95,
+): Promise<void> {
+  const png = encodePngRgba(img.w, img.h, img.data);
+  await encodeWebpFromPngBuffer(png, outPath, quality, alphaQuality);
 }
 
 async function runPool<T, R>(
@@ -271,7 +350,2444 @@ async function runPool<T, R>(
 }
 
 // ============================================================================
-// SVG Shared Helpers (Thick ink outline, dual cel-shading, glowing cores)
+// Pure-White Flood-Fill Cutout + Anti-Fringe White Un-Premultiply
+// ============================================================================
+
+function clampByte(v: number): number {
+  return v <= 0 ? 0 : v >= 255 ? 255 : Math.round(v);
+}
+
+function cropSubImage(src: RgbaImage, x0: number, y0: number, cw: number, ch: number): RgbaImage {
+  const out = new Uint8Array(cw * ch * 4);
+  for (let y = 0; y < ch; y++) {
+    const srcOff = ((y0 + y) * src.w + x0) * 4;
+    const dstOff = y * cw * 4;
+    out.set(src.data.subarray(srcOff, srcOff + cw * 4), dstOff);
+  }
+  return { w: cw, h: ch, data: out };
+}
+
+interface CutoutOptions {
+  /** Also remove large enclosed ultra-pure-white background pockets (e.g. arm-staff gaps) */
+  removeEnclosedPureWhite?: boolean;
+  /** Keep full horizontal width when cropping (for edge-to-edge walls) */
+  keepFullWidth?: boolean;
+  /** Extra padding in pixels around tight bbox (default 2) */
+  pad?: number;
+}
+
+function floodFillCutoutWhiteBg(cell: RgbaImage, opts: CutoutOptions = {}): RgbaImage {
+  const { w, h } = cell;
+  const data = new Uint8Array(cell.data);
+  const total = w * h;
+  const bgMask = new Uint8Array(total);
+  const queue = new Int32Array(total);
+  let head = 0;
+  let tail = 0;
+
+  const isWhiteBg = (idx: number): boolean => {
+    const o = idx * 4;
+    const r = data[o]!;
+    const g = data[o + 1]!;
+    const b = data[o + 2]!;
+    const maxC = r > g ? (r > b ? r : b) : g > b ? g : b;
+    const minC = r < g ? (r < b ? r : b) : g < b ? g : b;
+    return minC > 230 && maxC - minC < 26;
+  };
+
+  const enqueueIfBg = (x: number, y: number) => {
+    const idx = y * w + x;
+    if (bgMask[idx] === 0 && isWhiteBg(idx)) {
+      bgMask[idx] = 1;
+      queue[tail++] = idx;
+    }
+  };
+
+  // Seed BFS from all 4 cell borders
+  for (let x = 0; x < w; x++) {
+    enqueueIfBg(x, 0);
+    enqueueIfBg(x, h - 1);
+  }
+  for (let y = 1; y < h - 1; y++) {
+    enqueueIfBg(0, y);
+    enqueueIfBg(w - 1, y);
+  }
+
+  while (head < tail) {
+    const idx = queue[head++]!;
+    const x = idx % w;
+    const y = (idx - x) / w;
+    if (x > 0) enqueueIfBg(x - 1, y);
+    if (x + 1 < w) enqueueIfBg(x + 1, y);
+    if (y > 0) enqueueIfBg(x, y - 1);
+    if (y + 1 < h) enqueueIfBg(x, y + 1);
+  }
+
+  // Optional pass: remove large enclosed ultra-pure-white holes (gaps between limbs/wings/weapons)
+  if (opts.removeEnclosedPureWhite) {
+    const visited = new Uint8Array(total);
+    const comp = new Int32Array(total);
+    const isUltraWhite = (idx: number): boolean => {
+      const o = idx * 4;
+      const r = data[o]!;
+      const g = data[o + 1]!;
+      const b = data[o + 2]!;
+      const maxC = r > g ? (r > b ? r : b) : g > b ? g : b;
+      const minC = r < g ? (r < b ? r : b) : g < b ? g : b;
+      return minC >= 242 && maxC - minC <= 14;
+    };
+
+    for (let start = 0; start < total; start++) {
+      if (bgMask[start] !== 0 || visited[start] !== 0 || !isUltraWhite(start)) continue;
+      let chHead = 0;
+      let chTail = 0;
+      visited[start] = 1;
+      comp[chTail++] = start;
+      while (chHead < chTail) {
+        const idx = comp[chHead++]!;
+        const x = idx % w;
+        const y = (idx - x) / w;
+        const neighbors = [
+          x > 0 ? idx - 1 : -1,
+          x + 1 < w ? idx + 1 : -1,
+          y > 0 ? idx - w : -1,
+          y + 1 < h ? idx + w : -1,
+        ];
+        for (const n of neighbors) {
+          if (n >= 0 && bgMask[n] === 0 && visited[n] === 0 && isUltraWhite(n)) {
+            visited[n] = 1;
+            comp[chTail++] = n;
+          }
+        }
+      }
+      // Clear enclosed background holes (>= 45 px² at 512² scale)
+      if (chTail >= 45) {
+        for (let k = 0; k < chTail; k++) {
+          bgMask[comp[k]!] = 1;
+        }
+      }
+    }
+  }
+
+  // Expand bgMask by 1 pixel for very bright near-white JPEG fringe directly touching bg
+  const fringeExpand: number[] = [];
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const idx = y * w + x;
+      if (bgMask[idx] !== 0) continue;
+      let touchesBg = false;
+      for (let dy = -1; dy <= 1 && !touchesBg; dy++) {
+        const ny = y + dy;
+        if (ny < 0 || ny >= h) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          const nx = x + dx;
+          if (nx < 0 || nx >= w) continue;
+          if (bgMask[ny * w + nx] === 1) {
+            touchesBg = true;
+            break;
+          }
+        }
+      }
+      if (!touchesBg) continue;
+      const o = idx * 4;
+      const r = data[o]!;
+      const g = data[o + 1]!;
+      const b = data[o + 2]!;
+      const maxC = Math.max(r, g, b);
+      const minC = Math.min(r, g, b);
+      if (minC > 222 && maxC - minC < 26) {
+        fringeExpand.push(idx);
+      }
+    }
+  }
+  for (const idx of fringeExpand) {
+    bgMask[idx] = 1;
+  }
+
+  // Zero out background pixels
+  for (let i = 0; i < total; i++) {
+    if (bgMask[i] === 1) {
+      const o = i * 4;
+      data[o] = 0;
+      data[o + 1] = 0;
+      data[o + 2] = 0;
+      data[o + 3] = 0;
+    }
+  }
+
+  // Compute distance bands (Ring 1 & Ring 2) from transparent background
+  const ring = new Uint8Array(total);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const idx = y * w + x;
+      if (bgMask[idx] === 1) continue;
+      let near = false;
+      for (let dy = -1; dy <= 1 && !near; dy++) {
+        const ny = y + dy;
+        if (ny < 0 || ny >= h) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          const nx = x + dx;
+          if (nx < 0 || nx >= w) continue;
+          if (bgMask[ny * w + nx] === 1) {
+            near = true;
+            break;
+          }
+        }
+      }
+      if (near) ring[idx] = 1;
+    }
+  }
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const idx = y * w + x;
+      if (bgMask[idx] === 1 || ring[idx] === 1) continue;
+      let near1 = false;
+      for (let dy = -1; dy <= 1 && !near1; dy++) {
+        const ny = y + dy;
+        if (ny < 0 || ny >= h) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          const nx = x + dx;
+          if (nx < 0 || nx >= w) continue;
+          if (ring[ny * w + nx] === 1) {
+            near1 = true;
+            break;
+          }
+        }
+      }
+      if (near1) ring[idx] = 2;
+    }
+  }
+
+  // Anti-fringe edge feathering + un-premultiply against white (255,255,255)
+  for (let i = 0; i < total; i++) {
+    const rBand = ring[i]!;
+    if (rBand === 0) continue;
+    const o = i * 4;
+    const r = data[o]!;
+    const g = data[o + 1]!;
+    const b = data[o + 2]!;
+    const minC = Math.min(r, g, b);
+    const maxC = Math.max(r, g, b);
+    const sat = maxC - minC;
+
+    if (rBand === 1) {
+      if (minC > 125) {
+        // Estimate alpha cleanly from distance to white; preserves colored glow & ink edges
+        const soft = Math.max(0, Math.min(1, (248 - minC) / (248 - 110)));
+        const a = sat < 24 ? soft * soft : soft;
+        if (a < 0.06) {
+          data[o] = 0;
+          data[o + 1] = 0;
+          data[o + 2] = 0;
+          data[o + 3] = 0;
+        } else {
+          data[o] = clampByte((r - (1 - a) * 255) / a);
+          data[o + 1] = clampByte((g - (1 - a) * 255) / a);
+          data[o + 2] = clampByte((b - (1 - a) * 255) / a);
+          data[o + 3] = clampByte(a * 255);
+        }
+      }
+    } else if (rBand === 2) {
+      if (minC > 190 && sat < 36) {
+        const a = Math.max(0.18, Math.min(1, (252 - minC) / (252 - 175)));
+        data[o] = clampByte((r - (1 - a) * 255) / a);
+        data[o + 1] = clampByte((g - (1 - a) * 255) / a);
+        data[o + 2] = clampByte((b - (1 - a) * 255) / a);
+        data[o + 3] = clampByte(a * 255);
+      }
+    }
+  }
+
+  // Tight bounding box crop (ignoring faint JPEG specks with alpha < 22)
+  let minX = w;
+  let minY = h;
+  let maxX = -1;
+  let maxY = -1;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const a = data[(y * w + x) * 4 + 3]!;
+      if (a >= 22) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+  if (maxX < minX || maxY < minY) {
+    return { w: 4, h: 4, data: new Uint8Array(64) };
+  }
+
+  if (opts.keepFullWidth) {
+    minX = 0;
+    maxX = w - 1;
+  }
+
+  const pad = opts.pad ?? 2;
+  const cw = maxX - minX + 1;
+  const ch = maxY - minY + 1;
+  const outW = cw + pad * 2;
+  const outH = ch + pad * 2;
+  const out = new Uint8Array(outW * outH * 4);
+  for (let y = 0; y < ch; y++) {
+    const srcOff = ((minY + y) * w + minX) * 4;
+    const dstOff = ((y + pad) * outW + pad) * 4;
+    out.set(data.subarray(srcOff, srcOff + cw * 4), dstOff);
+  }
+  return { w: outW, h: outH, data: out };
+}
+
+// ============================================================================
+// High-Quality Supersampled Bilinear Resampling & Procedural Motion Frames
+// ============================================================================
+
+function sampleBilinearPremul(
+  src: RgbaImage,
+  sx: number,
+  sy: number,
+  outRgba: [number, number, number, number],
+): void {
+  if (sx < -0.5 || sy < -0.5 || sx > src.w - 0.5 || sy > src.h - 0.5) {
+    outRgba[0] = 0;
+    outRgba[1] = 0;
+    outRgba[2] = 0;
+    outRgba[3] = 0;
+    return;
+  }
+  const cx = Math.max(0, Math.min(src.w - 1, sx));
+  const cy = Math.max(0, Math.min(src.h - 1, sy));
+  const x0 = Math.floor(cx);
+  const y0 = Math.floor(cy);
+  const x1 = Math.min(src.w - 1, x0 + 1);
+  const y1 = Math.min(src.h - 1, y0 + 1);
+  const fx = cx - x0;
+  const fy = cy - y0;
+
+  const w00 = (1 - fx) * (1 - fy);
+  const w10 = fx * (1 - fy);
+  const w01 = (1 - fx) * fy;
+  const w11 = fx * fy;
+
+  const d = src.data;
+  const i00 = (y0 * src.w + x0) * 4;
+  const i10 = (y0 * src.w + x1) * 4;
+  const i01 = (y1 * src.w + x0) * 4;
+  const i11 = (y1 * src.w + x1) * 4;
+
+  const a00 = d[i00 + 3]! / 255;
+  const a10 = d[i10 + 3]! / 255;
+  const a01 = d[i01 + 3]! / 255;
+  const a11 = d[i11 + 3]! / 255;
+
+  const a = a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11;
+  if (a <= 1e-4) {
+    outRgba[0] = 0;
+    outRgba[1] = 0;
+    outRgba[2] = 0;
+    outRgba[3] = 0;
+    return;
+  }
+  const pr = d[i00]! * a00 * w00 + d[i10]! * a10 * w10 + d[i01]! * a01 * w01 + d[i11]! * a11 * w11;
+  const pg =
+    d[i00 + 1]! * a00 * w00 +
+    d[i10 + 1]! * a10 * w10 +
+    d[i01 + 1]! * a01 * w01 +
+    d[i11 + 1]! * a11 * w11;
+  const pb =
+    d[i00 + 2]! * a00 * w00 +
+    d[i10 + 2]! * a10 * w10 +
+    d[i01 + 2]! * a01 * w01 +
+    d[i11 + 2]! * a11 * w11;
+
+  outRgba[0] = pr / a;
+  outRgba[1] = pg / a;
+  outRgba[2] = pb / a;
+  outRgba[3] = a * 255;
+}
+
+function smoothstep(edge0: number, edge1: number, x: number): number {
+  const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
+  return t * t * (3 - 2 * t);
+}
+
+interface WarpParams {
+  tiltDeg?: number;
+  scaleX?: number;
+  scaleY?: number;
+  bobY?: number;
+  pivotY?: number;
+  strideShear?: number;
+  wingFlap?: number;
+  wingSpan?: number;
+  warmPulse?: number;
+  droneRotorPhase?: number;
+  fitScale?: number;
+}
+
+function renderWarpedSprite(
+  src: RgbaImage,
+  outW: number,
+  outH: number,
+  params: WarpParams = {},
+): RgbaImage {
+  const out = new Uint8Array(outW * outH * 4);
+  const fitMargin = params.fitScale ?? 0.88;
+  const baseScale = Math.min((outW * fitMargin) / src.w, (outH * fitMargin) / src.h);
+
+  const tiltRad = ((params.tiltDeg ?? 0) * Math.PI) / 180;
+  const cosA = Math.cos(-tiltRad);
+  const sinA = Math.sin(-tiltRad);
+  const sxFactor = params.scaleX ?? 1;
+  const syFactor = params.scaleY ?? 1;
+  const bobPx = (params.bobY ?? 0) * outH;
+  const pivotY = params.pivotY ?? 0.82;
+  const strideShear = params.strideShear ?? 0;
+  const wingFlap = params.wingFlap ?? 0;
+  const wingSpan = params.wingSpan ?? 1;
+  const warmPulse = params.warmPulse ?? 0;
+  const droneRotorPhase = params.droneRotorPhase;
+
+  const dstPivotX = outW * 0.5;
+  const dstPivotY = outH * pivotY + bobPx;
+  const srcPivotX = src.w * 0.5;
+  const srcPivotY = src.h * pivotY;
+
+  // 2×2 supersampling for crisp, alias-free downscaling
+  const offsets = [-0.25, 0.25];
+  const sample: [number, number, number, number] = [0, 0, 0, 0];
+
+  for (let y = 0; y < outH; y++) {
+    for (let x = 0; x < outW; x++) {
+      let accR = 0;
+      let accG = 0;
+      let accB = 0;
+      let accA = 0;
+
+      for (let oy = 0; oy < 2; oy++) {
+        for (let ox = 0; ox < 2; ox++) {
+          const px = x + 0.5 + offsets[ox]!;
+          const py = y + 0.5 + offsets[oy]!;
+
+          let dx = (px - dstPivotX) / baseScale;
+          let dy = (py - dstPivotY) / baseScale;
+
+          // Inverse non-uniform squash/stretch
+          dx /= sxFactor;
+          dy /= syFactor;
+
+          // Inverse torso tilt around pivot
+          let rx = dx * cosA - dy * sinA;
+          let ry = dx * sinA + dy * cosA;
+
+          // Subtle lower-body alternating gait shear
+          if (strideShear !== 0) {
+            const normY = (ry + srcPivotY) / src.h;
+            const legFactor = smoothstep(0.58, 0.96, normY);
+            rx -= strideShear * legFactor * src.w * (normY > 0.78 ? 1 : 0.6);
+          }
+
+          // Wingbeat deformation for winged enemies (smoothly affects outer wings only)
+          if (wingFlap !== 0) {
+            const normX = Math.abs(rx) / (src.w * 0.5);
+            const wingW = smoothstep(0.2, 0.55, normX);
+            if (wingW > 0) {
+              rx /= 1 + (wingSpan - 1) * wingW;
+              ry -= wingFlap * wingW * src.h * normX;
+            }
+          }
+
+          const srcX = srcPivotX + rx;
+          const srcY = srcPivotY + ry;
+          sampleBilinearPremul(src, srcX, srcY, sample);
+          const a = sample[3] / 255;
+          accR += sample[0] * a;
+          accG += sample[1] * a;
+          accB += sample[2] * a;
+          accA += a;
+        }
+      }
+
+      const avgA = accA * 0.25;
+      const o = (y * outW + x) * 4;
+      if (avgA <= 0.01) {
+        out[o] = 0;
+        out[o + 1] = 0;
+        out[o + 2] = 0;
+        out[o + 3] = 0;
+        continue;
+      }
+
+      let r = accR / accA;
+      let g = accG / accA;
+      let b = accB / accA;
+
+      // Volatile core glow pulse (enhances warm orange/yellow glowing regions)
+      if (warmPulse > 0) {
+        if (r > 155 && r > b * 1.35 && g > 55) {
+          const heat = Math.min(1, (r - b) / 160);
+          r = Math.min(255, r + 52 * warmPulse * heat);
+          g = Math.min(255, g + 68 * warmPulse * heat);
+          b = Math.min(255, b + 36 * warmPulse * heat);
+        }
+      }
+
+      // Drone rotor spinning highlight shimmer across the 4 corner rotor discs
+      if (droneRotorPhase !== undefined) {
+        const nx = (x + 0.5) / outW - 0.5;
+        const ny = (y + 0.5) / outH - 0.5;
+        if (Math.abs(nx) > 0.14 && Math.abs(ny) > 0.1) {
+          const cx = nx < 0 ? -0.3 : 0.3;
+          const cy = ny < 0 ? -0.25 : 0.25;
+          const rdx = nx - cx;
+          const rdy = ny - cy;
+          const rDist = Math.hypot(rdx, rdy);
+          if (rDist < 0.22 && b > r * 0.92 && g > 120) {
+            const ang = Math.atan2(rdy, rdx) + droneRotorPhase;
+            const blade = Math.pow(Math.max(0, Math.cos(ang * 2)), 4);
+            r = Math.min(255, r + 48 * blade);
+            g = Math.min(255, g + 72 * blade);
+            b = Math.min(255, b + 85 * blade);
+          }
+        }
+      }
+
+      out[o] = clampByte(r);
+      out[o + 1] = clampByte(g);
+      out[o + 2] = clampByte(b);
+      out[o + 3] = clampByte(avgA * 255);
+    }
+  }
+  return { w: outW, h: outH, data: out };
+}
+
+function resizeExactStretch(src: RgbaImage, outW: number, outH: number): RgbaImage {
+  const out = new Uint8Array(outW * outH * 4);
+  const sample: [number, number, number, number] = [0, 0, 0, 0];
+  const offsets = [-0.25, 0.25];
+  for (let y = 0; y < outH; y++) {
+    for (let x = 0; x < outW; x++) {
+      let accR = 0;
+      let accG = 0;
+      let accB = 0;
+      let accA = 0;
+      for (let oy = 0; oy < 2; oy++) {
+        for (let ox = 0; ox < 2; ox++) {
+          const sx = ((x + 0.5 + offsets[ox]!) / outW) * src.w - 0.5;
+          const sy = ((y + 0.5 + offsets[oy]!) / outH) * src.h - 0.5;
+          sampleBilinearPremul(src, sx, sy, sample);
+          const a = sample[3] / 255;
+          accR += sample[0] * a;
+          accG += sample[1] * a;
+          accB += sample[2] * a;
+          accA += a;
+        }
+      }
+      const o = (y * outW + x) * 4;
+      const avgA = accA * 0.25;
+      if (avgA <= 0.01) {
+        out[o + 3] = 0;
+      } else {
+        out[o] = clampByte(accR / accA);
+        out[o + 1] = clampByte(accG / accA);
+        out[o + 2] = clampByte(accB / accA);
+        out[o + 3] = clampByte(avgA * 255);
+      }
+    }
+  }
+  return { w: outW, h: outH, data: out };
+}
+
+function compositeOverlayMasked(base: RgbaImage, overlay: RgbaImage): RgbaImage {
+  const out = new Uint8Array(base.data);
+  const len = base.w * base.h;
+  for (let i = 0; i < len; i++) {
+    const o = i * 4;
+    const baseA = out[o + 3]! / 255;
+    if (baseA <= 0.05) continue;
+    const ovA = (overlay.data[o + 3]! / 255) * baseA;
+    if (ovA <= 0.005) continue;
+    const inv = 1 - ovA;
+    out[o] = clampByte(out[o]! * inv + overlay.data[o]! * ovA);
+    out[o + 1] = clampByte(out[o + 1]! * inv + overlay.data[o + 1]! * ovA);
+    out[o + 2] = clampByte(out[o + 2]! * inv + overlay.data[o + 2]! * ovA);
+  }
+  return { w: base.w, h: base.h, data: out };
+}
+
+// ============================================================================
+// Animation Archetype Frame Builders
+// ============================================================================
+
+type AnimArchetype = 'walker' | 'heavy' | 'runner' | 'flyer' | 'bomber' | 'boss_heavy' | 'boss_flyer' | 'boss_melt';
+
+function generate4AnimFrames(
+  name: string,
+  cutout: RgbaImage,
+  outW: number,
+  outH: number,
+  archetype: AnimArchetype,
+): AtlasEntrySpec[] {
+  const configs: WarpParams[] = (() => {
+    switch (archetype) {
+      case 'walker':
+        return [
+          { tiltDeg: -4.5, scaleX: 1.03, scaleY: 0.97, bobY: 0.018, strideShear: -0.028 },
+          { tiltDeg: 0.6, scaleX: 0.97, scaleY: 1.035, bobY: -0.022, strideShear: 0.006 },
+          { tiltDeg: 4.5, scaleX: 1.03, scaleY: 0.97, bobY: 0.018, strideShear: 0.028 },
+          { tiltDeg: -0.6, scaleX: 0.98, scaleY: 1.025, bobY: -0.016, strideShear: -0.006 },
+        ];
+      case 'heavy':
+        return [
+          { tiltDeg: -3.2, scaleX: 1.035, scaleY: 0.965, bobY: 0.02, strideShear: -0.02 },
+          { tiltDeg: 0, scaleX: 0.975, scaleY: 1.03, bobY: -0.018, strideShear: 0 },
+          { tiltDeg: 3.2, scaleX: 1.035, scaleY: 0.965, bobY: 0.02, strideShear: 0.02 },
+          { tiltDeg: 0, scaleX: 0.985, scaleY: 1.02, bobY: -0.014, strideShear: 0 },
+        ];
+      case 'runner':
+        return [
+          { tiltDeg: -4.8, scaleX: 1.07, scaleY: 0.92, bobY: 0.028, pivotY: 0.72 },
+          { tiltDeg: 2.8, scaleX: 0.94, scaleY: 1.075, bobY: -0.048, pivotY: 0.72 },
+          { tiltDeg: 4.5, scaleX: 0.96, scaleY: 1.04, bobY: -0.032, pivotY: 0.72 },
+          { tiltDeg: -2.2, scaleX: 1.05, scaleY: 0.94, bobY: 0.018, pivotY: 0.72 },
+        ];
+      case 'flyer':
+        return [
+          { tiltDeg: -2.0, bobY: 0.028, pivotY: 0.55, wingFlap: -0.17, wingSpan: 0.93 },
+          { tiltDeg: 0, bobY: -0.005, pivotY: 0.55, wingFlap: -0.02, wingSpan: 1.03 },
+          { tiltDeg: 2.0, bobY: -0.036, pivotY: 0.55, wingFlap: 0.18, wingSpan: 1.04 },
+          { tiltDeg: 0, bobY: 0.006, pivotY: 0.55, wingFlap: 0.04, wingSpan: 0.96 },
+        ];
+      case 'bomber':
+        return [
+          { tiltDeg: -4.2, scaleX: 1.03, scaleY: 0.97, bobY: 0.018, warmPulse: 0.05 },
+          { tiltDeg: 1.0, scaleX: 0.97, scaleY: 1.035, bobY: -0.02, warmPulse: 0.55 },
+          { tiltDeg: 4.2, scaleX: 1.04, scaleY: 0.965, bobY: 0.016, warmPulse: 1.0 },
+          { tiltDeg: -1.0, scaleX: 0.98, scaleY: 1.025, bobY: -0.014, warmPulse: 0.42 },
+        ];
+      case 'boss_heavy':
+        return [
+          { tiltDeg: -2.8, scaleX: 1.03, scaleY: 0.97, bobY: 0.018, fitScale: 0.9 },
+          { tiltDeg: 0.4, scaleX: 0.98, scaleY: 1.025, bobY: -0.018, fitScale: 0.9 },
+          { tiltDeg: 2.8, scaleX: 1.03, scaleY: 0.97, bobY: 0.018, fitScale: 0.9 },
+          { tiltDeg: -0.4, scaleX: 0.985, scaleY: 1.018, bobY: -0.012, fitScale: 0.9 },
+        ];
+      case 'boss_flyer':
+        return [
+          { tiltDeg: -2.2, bobY: 0.025, pivotY: 0.54, wingFlap: -0.15, wingSpan: 0.94, fitScale: 0.9 },
+          { tiltDeg: 0, bobY: -0.005, pivotY: 0.54, wingFlap: -0.02, wingSpan: 1.02, fitScale: 0.9 },
+          { tiltDeg: 2.2, bobY: -0.032, pivotY: 0.54, wingFlap: 0.16, wingSpan: 1.04, fitScale: 0.9 },
+          { tiltDeg: 0, bobY: 0.006, pivotY: 0.54, wingFlap: 0.04, wingSpan: 0.97, fitScale: 0.9 },
+        ];
+      case 'boss_melt':
+        return [
+          { tiltDeg: -2.6, scaleX: 1.028, scaleY: 0.972, bobY: 0.016, warmPulse: 0.1, fitScale: 0.9 },
+          { tiltDeg: 0.5, scaleX: 0.98, scaleY: 1.026, bobY: -0.016, warmPulse: 0.6, fitScale: 0.9 },
+          { tiltDeg: 2.6, scaleX: 1.035, scaleY: 0.968, bobY: 0.015, warmPulse: 1.0, fitScale: 0.9 },
+          { tiltDeg: -0.5, scaleX: 0.985, scaleY: 1.02, bobY: -0.012, warmPulse: 0.45, fitScale: 0.9 },
+        ];
+    }
+  })();
+
+  return configs.map((cfg, i) => ({
+    name: `${name}_${i}`,
+    w: outW,
+    h: outH,
+    image: renderWarpedSprite(cutout, outW, outH, cfg),
+  }));
+}
+
+// ============================================================================
+// Pixel-Level Volumetric Light-Painting Engine (2D FBM / Fluid Vortex / Fractal)
+// ============================================================================
+
+type Rgb = readonly [number, number, number];
+
+class HdrCanvas {
+  readonly w: number;
+  readonly h: number;
+  // Base premultiplied color + opacity (for opaque/smoky/dark depth layers)
+  readonly baseR: Float32Array;
+  readonly baseG: Float32Array;
+  readonly baseB: Float32Array;
+  readonly baseA: Float32Array;
+  // Linear HDR emissive light accumulation (for glowing plasma/fire/arcs/sparks)
+  readonly emitR: Float32Array;
+  readonly emitG: Float32Array;
+  readonly emitB: Float32Array;
+
+  constructor(w: number, h: number) {
+    this.w = w;
+    this.h = h;
+    const n = w * h;
+    this.baseR = new Float32Array(n);
+    this.baseG = new Float32Array(n);
+    this.baseB = new Float32Array(n);
+    this.baseA = new Float32Array(n);
+    this.emitR = new Float32Array(n);
+    this.emitG = new Float32Array(n);
+    this.emitB = new Float32Array(n);
+  }
+
+  /** Standard Porter-Duff "over" onto the dark/opaque base layer */
+  overBase(x: number, y: number, r: number, g: number, b: number, a: number): void {
+    if (a <= 0 || x < 0 || y < 0 || x >= this.w || y >= this.h) return;
+    const ca = a > 1 ? 1 : a;
+    const i = y * this.w + x;
+    const inv = 1 - ca;
+    this.baseR[i] = r * ca + this.baseR[i]! * inv;
+    this.baseG[i] = g * ca + this.baseG[i]! * inv;
+    this.baseB[i] = b * ca + this.baseB[i]! * inv;
+    this.baseA[i] = ca + this.baseA[i]! * inv;
+  }
+
+  /** Accumulate linear radiant light energy */
+  addLight(x: number, y: number, r: number, g: number, b: number, intensity = 1): void {
+    if (intensity <= 0 || x < 0 || y < 0 || x >= this.w || y >= this.h) return;
+    const i = y * this.w + x;
+    this.emitR[i] = this.emitR[i]! + r * intensity;
+    this.emitG[i] = this.emitG[i]! + g * intensity;
+    this.emitB[i] = this.emitB[i]! + b * intensity;
+  }
+
+  /** Soft radial HDR glow splat */
+  splatGlow(
+    cx: number,
+    cy: number,
+    radius: number,
+    col: Rgb,
+    intensity: number,
+    falloffPow = 2.2,
+  ): void {
+    if (radius <= 0.5 || intensity <= 0) return;
+    const x0 = Math.max(0, Math.floor(cx - radius));
+    const x1 = Math.min(this.w - 1, Math.ceil(cx + radius));
+    const y0 = Math.max(0, Math.floor(cy - radius));
+    const y1 = Math.min(this.h - 1, Math.ceil(cy + radius));
+    const invR = 1 / radius;
+    for (let y = y0; y <= y1; y++) {
+      const dy = (y + 0.5 - cy) * invR;
+      const dy2 = dy * dy;
+      for (let x = x0; x <= x1; x++) {
+        const dx = (x + 0.5 - cx) * invR;
+        const d2 = dx * dx + dy2;
+        if (d2 >= 1) continue;
+        const w = Math.pow(1 - Math.sqrt(d2), falloffPow) * intensity;
+        const i = y * this.w + x;
+        this.emitR[i] = this.emitR[i]! + col[0] * w;
+        this.emitG[i] = this.emitG[i]! + col[1] * w;
+        this.emitB[i] = this.emitB[i]! + col[2] * w;
+      }
+    }
+  }
+
+  /** Crisp 4-point optical star sparkle */
+  splatStarGlint(
+    cx: number,
+    cy: number,
+    size: number,
+    col: Rgb,
+    intensity: number,
+    angle = 0,
+  ): void {
+    const x0 = Math.max(0, Math.floor(cx - size));
+    const x1 = Math.min(this.w - 1, Math.ceil(cx + size));
+    const y0 = Math.max(0, Math.floor(cy - size));
+    const y1 = Math.min(this.h - 1, Math.ceil(cy + size));
+    const ca = Math.cos(-angle);
+    const sa = Math.sin(-angle);
+    for (let y = y0; y <= y1; y++) {
+      const dy = y + 0.5 - cy;
+      for (let x = x0; x <= x1; x++) {
+        const dx = x + 0.5 - cx;
+        const rx = Math.abs(dx * ca - dy * sa);
+        const ry = Math.abs(dx * sa + dy * ca);
+        const dist = Math.hypot(dx, dy);
+        if (dist > size) continue;
+        const env = Math.pow(Math.max(0, 1 - dist / size), 1.6);
+        const rayH = Math.exp(-ry * 1.15) * Math.exp(-(rx / (size * 0.42)));
+        const rayV = Math.exp(-rx * 1.15) * Math.exp(-(ry / (size * 0.42)));
+        const core = Math.exp(-(dist * dist) / (size * size * 0.045));
+        const val = (rayH + rayV + core * 1.35) * env * intensity;
+        if (val > 0.002) {
+          const i = y * this.w + x;
+          this.emitR[i] = this.emitR[i]! + col[0] * val;
+          this.emitG[i] = this.emitG[i]! + col[1] * val;
+          this.emitB[i] = this.emitB[i]! + col[2] * val;
+        }
+      }
+    }
+  }
+
+  /** Exact SDF glowing tapered segment (for fractal arcs, razor streaks, crystal ridges) */
+  drawGlowSegment(
+    x1: number,
+    y1: number,
+    x2: number,
+    y2: number,
+    coreRadius: number,
+    glowRadius: number,
+    coreCol: Rgb,
+    glowCol: Rgb,
+    intensity: number,
+    taperEnd = 1.0,
+    noiseSeed = 0,
+  ): void {
+    const pad = Math.ceil(glowRadius * 2.8 + 2);
+    const minX = Math.max(0, Math.floor(Math.min(x1, x2) - pad));
+    const maxX = Math.min(this.w - 1, Math.ceil(Math.max(x1, x2) + pad));
+    const minY = Math.max(0, Math.floor(Math.min(y1, y2) - pad));
+    const maxY = Math.min(this.h - 1, Math.ceil(Math.max(y1, y2) + pad));
+    const vx = x2 - x1;
+    const vy = y2 - y1;
+    const lenSq = Math.max(1e-4, vx * vx + vy * vy);
+
+    for (let y = minY; y <= maxY; y++) {
+      const py = y + 0.5;
+      for (let x = minX; x <= maxX; x++) {
+        const px = x + 0.5;
+        let t = ((px - x1) * vx + (py - y1) * vy) / lenSq;
+        if (t < 0) t = 0;
+        else if (t > 1) t = 1;
+        const projX = x1 + vx * t;
+        const projY = y1 + vy * t;
+        const d = Math.hypot(px - projX, py - projY);
+        const taper = 1 + (taperEnd - 1) * t;
+        const cr = Math.max(0.45, coreRadius * taper);
+        const gr = Math.max(1.2, glowRadius * taper);
+        if (d > gr * 2.9) continue;
+
+        const coreVal = Math.exp(-(d * d) / (2 * cr * cr));
+        let glowVal = Math.exp(-(d * d) / (2 * gr * gr));
+        if (noiseSeed !== 0 && glowVal > 0.01) {
+          const crackle = 0.72 + 0.56 * noise2D(px * 0.14, py * 0.14, noiseSeed);
+          glowVal *= crackle;
+        }
+        const i = y * this.w + x;
+        const ci = coreVal * intensity * 1.45;
+        const gi = glowVal * intensity * 0.58;
+        this.emitR[i] = this.emitR[i]! + coreCol[0] * ci + glowCol[0] * gi;
+        this.emitG[i] = this.emitG[i]! + coreCol[1] * ci + glowCol[1] * gi;
+        this.emitB[i] = this.emitB[i]! + coreCol[2] * ci + glowCol[2] * gi;
+      }
+    }
+  }
+
+  /** Export to straight RGBA8888 with filmic white-hot highlight rolloff & zero dark fringes */
+  toRgbaImage(hotBoostScale = 0.3): RgbaImage {
+    const out = new Uint8Array(this.w * this.h * 4);
+    const n = this.w * this.h;
+    for (let i = 0; i < n; i++) {
+      const er = this.emitR[i]!;
+      const eg = this.emitG[i]!;
+      const eb = this.emitB[i]!;
+      const peak = er > eg ? (er > eb ? er : eb) : eg > eb ? eg : eb;
+      const hot = peak > 1.05 ? (peak - 1.05) * hotBoostScale : 0;
+
+      const tr = er > 1e-4 || hot > 0 ? 1 - Math.exp(-(er + hot)) : 0;
+      const tg = eg > 1e-4 || hot > 0 ? 1 - Math.exp(-(eg + hot)) : 0;
+      const tb = eb > 1e-4 || hot > 0 ? 1 - Math.exp(-(eb + hot)) : 0;
+      const tMax = tr > tg ? (tr > tb ? tr : tb) : tg > tb ? tg : tb;
+
+      const pa = this.baseA[i]!;
+      const pr = Math.min(1, this.baseR[i]! + tr);
+      const pg = Math.min(1, this.baseG[i]! + tg);
+      const pb = Math.min(1, this.baseB[i]! + tb);
+
+      const alpha = Math.min(1, Math.max(pa, tMax));
+      const o = i * 4;
+      if (alpha <= 0.004) {
+        out[o] = 0;
+        out[o + 1] = 0;
+        out[o + 2] = 0;
+        out[o + 3] = 0;
+      } else {
+        out[o] = clampByte((pr / alpha) * 255);
+        out[o + 1] = clampByte((pg / alpha) * 255);
+        out[o + 2] = clampByte((pb / alpha) * 255);
+        out[o + 3] = clampByte(alpha * 255);
+      }
+    }
+    return { w: this.w, h: this.h, data: out };
+  }
+}
+
+// Deterministic seeded PRNG (xorshift32)
+function makeRng(seed: number): () => number {
+  let s = seed >>> 0 || 1;
+  return () => {
+    s ^= s << 13;
+    s ^= s >>> 17;
+    s ^= s << 5;
+    s >>>= 0;
+    return (s & 0xffffff) / 0x1000000;
+  };
+}
+
+function hash2D(ix: number, iy: number, seed: number): number {
+  let h = Math.imul(ix, 374761393) + Math.imul(iy, 668265263) + Math.imul(seed, 1442695041);
+  h = (h ^ (h >>> 13)) >>> 0;
+  h = Math.imul(h, 1274126177) >>> 0;
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967295;
+}
+
+function noise2D(x: number, y: number, seed: number): number {
+  const ix = Math.floor(x);
+  const iy = Math.floor(y);
+  const fx = x - ix;
+  const fy = y - iy;
+  const ux = fx * fx * fx * (fx * (fx * 6 - 15) + 10);
+  const uy = fy * fy * fy * (fy * (fy * 6 - 15) + 10);
+  const n00 = hash2D(ix, iy, seed);
+  const n10 = hash2D(ix + 1, iy, seed);
+  const n01 = hash2D(ix, iy + 1, seed);
+  const n11 = hash2D(ix + 1, iy + 1, seed);
+  const nx0 = n00 + (n10 - n00) * ux;
+  const nx1 = n01 + (n11 - n01) * ux;
+  return nx0 + (nx1 - nx0) * uy;
+}
+
+function fbm2D(x: number, y: number, seed: number, octaves = 4): number {
+  let sum = 0;
+  let amp = 0.5;
+  let freq = 1;
+  let norm = 0;
+  for (let o = 0; o < octaves; o++) {
+    sum += amp * noise2D(x * freq, y * freq, seed + o * 1013);
+    norm += amp;
+    freq *= 2.04;
+    amp *= 0.52;
+  }
+  return sum / norm;
+}
+
+function ridgedFbm2D(x: number, y: number, seed: number, octaves = 4): number {
+  let sum = 0;
+  let amp = 0.52;
+  let freq = 1;
+  let norm = 0;
+  for (let o = 0; o < octaves; o++) {
+    const n = noise2D(x * freq, y * freq, seed + o * 1619);
+    const ridge = 1 - Math.abs(n * 2 - 1);
+    sum += amp * ridge * ridge;
+    norm += amp;
+    freq *= 2.08;
+    amp *= 0.5;
+  }
+  return sum / norm;
+}
+
+function warpedFbm2D(x: number, y: number, seed: number, warp = 1.15, octaves = 4): number {
+  const qx = fbm2D(x + 1.7, y + 9.2, seed + 17, 3) - 0.5;
+  const qy = fbm2D(x + 8.3, y + 2.8, seed + 53, 3) - 0.5;
+  return fbm2D(x + qx * warp * 2, y + qy * warp * 2, seed + 97, octaves);
+}
+
+function lerpRgb(a: Rgb, b: Rgb, t: number): Rgb {
+  const c = t <= 0 ? 0 : t >= 1 ? 1 : t;
+  return [a[0] + (b[0] - a[0]) * c, a[1] + (b[1] - a[1]) * c, a[2] + (b[2] - a[2]) * c];
+}
+
+function evalColorRamp(stops: ReadonlyArray<{ t: number; c: Rgb }>, t: number): Rgb {
+  if (t <= stops[0]!.t) return stops[0]!.c;
+  for (let i = 1; i < stops.length; i++) {
+    const prev = stops[i - 1]!;
+    const cur = stops[i]!;
+    if (t <= cur.t) {
+      const f = (t - prev.t) / Math.max(1e-5, cur.t - prev.t);
+      return lerpRgb(prev.c, cur.c, f);
+    }
+  }
+  return stops[stops.length - 1]!.c;
+}
+
+function distToSegment(
+  px: number,
+  py: number,
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+): { dist: number; t: number } {
+  const vx = x2 - x1;
+  const vy = y2 - y1;
+  const lenSq = Math.max(1e-5, vx * vx + vy * vy);
+  let t = ((px - x1) * vx + (py - y1) * vy) / lenSq;
+  if (t < 0) t = 0;
+  else if (t > 1) t = 1;
+  return { dist: Math.hypot(px - (x1 + vx * t), py - (y1 + vy * t)), t };
+}
+
+/** Recursive midpoint-displacement fractal lightning polyline */
+function generateFractalPolyline(
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+  depth: number,
+  roughness: number,
+  rng: () => number,
+): Array<{ x: number; y: number }> {
+  let pts: Array<{ x: number; y: number }> = [
+    { x: x1, y: y1 },
+    { x: x2, y: y2 },
+  ];
+  let disp = roughness;
+  for (let d = 0; d < depth; d++) {
+    const next: Array<{ x: number; y: number }> = [pts[0]!];
+    for (let i = 0; i < pts.length - 1; i++) {
+      const a = pts[i]!;
+      const b = pts[i + 1]!;
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const len = Math.hypot(dx, dy);
+      const nx = len > 1e-4 ? -dy / len : 0;
+      const ny = len > 1e-4 ? dx / len : 1;
+      const offset = (rng() * 2 - 1) * disp * len;
+      next.push({ x: (a.x + b.x) * 0.5 + nx * offset, y: (a.y + b.y) * 0.5 + ny * offset });
+      next.push(b);
+    }
+    pts = next;
+    disp *= 0.62;
+  }
+  return pts;
+}
+
+// ----------------------------------------------------------------------------
+// 1. Volumetric Fluid Vortex Tornadoes (Multi-arm log spiral + warped FBM + eye)
+// ----------------------------------------------------------------------------
+function renderFluidVortex(
+  size: number,
+  seed: number,
+  palette: {
+    smoke: Rgb;
+    outer: Rgb;
+    mid: Rgb;
+    bright: Rgb;
+    core: Rgb;
+    particle: Rgb;
+    arms: number;
+    twist: number;
+    iceSparkle?: boolean;
+  },
+): RgbaImage {
+  const c = new HdrCanvas(size, size);
+  const half = size * 0.5;
+  const rng = makeRng(seed * 7919 + 31);
+
+  for (let y = 0; y < size; y++) {
+    const ny = (y + 0.5 - half) / half;
+    for (let x = 0; x < size; x++) {
+      const nx = (x + 0.5 - half) / half;
+      const r = Math.hypot(nx, ny);
+      if (r >= 0.99) continue;
+
+      const theta = Math.atan2(ny, nx);
+      const logR = Math.log(Math.max(0.055, r));
+
+      // Swirl coordinates into rotating domain for organic fluid advection
+      const swirlAngle = theta + palette.twist * logR;
+      const sx = Math.cos(swirlAngle) * r * 3.4;
+      const sy = Math.sin(swirlAngle) * r * 3.4;
+
+      const turb = warpedFbm2D(sx + 2.1, sy - 1.4, seed + 11, 0.95, 4);
+      const fine = ridgedFbm2D(sx * 1.55 - 3.2, sy * 1.55 + 1.8, seed + 41, 3);
+
+      // Multi-arm spiral density ribbons
+      const armPhase = palette.arms * swirlAngle + (turb - 0.5) * 3.2;
+      const broadArm = Math.pow(0.5 + 0.5 * Math.cos(armPhase), 1.45);
+      const razorArm = Math.pow(
+        0.5 + 0.5 * Math.cos(palette.arms * (theta + (palette.twist + 1.35) * logR) + (fine - 0.5) * 2.2),
+        4.6,
+      );
+
+      // Radial silhouette envelope (smooth feather to 0 at edge, hollow-bright eye at center)
+      const outerFade = smoothstep(0.97, 0.34, r);
+      const edgeNoiseFade = smoothstep(0.96, 0.52, r + (turb - 0.5) * 0.22);
+      const innerClear = 0.35 + 0.65 * smoothstep(0.04, 0.26, r);
+
+      const cloudDensity =
+        (broadArm * 0.68 + turb * 0.48 + fine * 0.28) * outerFade * edgeNoiseFade * innerClear;
+
+      // Subtle dark/saturated turbulent backing so vortex pops on bright & dark terrain alike
+      if (cloudDensity > 0.04) {
+        const backAlpha = Math.min(0.66, cloudDensity * 0.72 * smoothstep(0.95, 0.22, r));
+        c.overBase(x, y, palette.smoke[0], palette.smoke[1], palette.smoke[2], backAlpha);
+      }
+
+      // Luminous fluid body color ramp
+      const heat = Math.min(1, cloudDensity * 0.78 + razorArm * 0.45 * outerFade + (1 - r) * 0.28);
+      const col = evalColorRamp(
+        [
+          { t: 0.0, c: palette.outer },
+          { t: 0.38, c: palette.mid },
+          { t: 0.74, c: palette.bright },
+          { t: 1.0, c: palette.core },
+        ],
+        heat,
+      );
+      const bodyLight =
+        (cloudDensity * 0.92 + razorArm * 0.85 * outerFade * smoothstep(0.08, 0.25, r)) *
+        smoothstep(0.98, 0.55, r);
+      c.addLight(x, y, col[0], col[1], col[2], bodyLight * 1.15);
+
+      // White-hot incandescent vortex eye ring + pinpoint center glow
+      const eyeRing = Math.exp(-Math.pow((r - 0.145) / 0.072, 2)) * (0.75 + 0.45 * fine);
+      const eyeCore = Math.exp(-Math.pow(r / 0.105, 2));
+      const eyeEnergy = eyeRing * 1.15 + eyeCore * 1.9;
+      if (eyeEnergy > 0.01) {
+        const eyeCol = lerpRgb(palette.bright, palette.core, Math.min(1, eyeCore * 1.1 + 0.3));
+        c.addLight(x, y, eyeCol[0], eyeCol[1], eyeCol[2], eyeEnergy);
+      }
+    }
+  }
+
+  // Orbiting debris / spark / ice-crystal streaks flying along spiral tangents
+  const particleCount = palette.iceSparkle ? 34 : 40;
+  for (let i = 0; i < particleCount; i++) {
+    const r = 0.24 + rng() * 0.64;
+    const ang = rng() * Math.PI * 2;
+    const px = half + Math.cos(ang) * r * half;
+    const py = half + Math.sin(ang) * r * half;
+    const tang = ang + Math.PI * 0.5 + 0.28; // inward/outward spiral tangent
+    const len = (3.5 + rng() * 8.5) * (size / 160);
+    if (palette.iceSparkle && i % 3 === 0) {
+      c.splatStarGlint(px, py, 3.8 + rng() * 5.2, palette.core, 0.95 + rng() * 0.6, ang);
+    } else {
+      c.drawGlowSegment(
+        px - Math.cos(tang) * len * 0.5,
+        py - Math.sin(tang) * len * 0.5,
+        px + Math.cos(tang) * len * 0.5,
+        py + Math.sin(tang) * len * 0.5,
+        0.75,
+        2.1,
+        palette.core,
+        palette.particle,
+        0.75 + rng() * 0.75,
+        0.35,
+      );
+    }
+  }
+
+  return c.toRgbaImage(0.32);
+}
+
+// ----------------------------------------------------------------------------
+// 2. High-Energy Plasma Fireball Explosion (FBM billowing cloud + platinum core)
+// ----------------------------------------------------------------------------
+function renderExplosionFireball(size: number, seed: number): RgbaImage {
+  const c = new HdrCanvas(size, size);
+  const half = size * 0.5;
+  const rng = makeRng(seed * 3571);
+
+  for (let y = 0; y < size; y++) {
+    const ny = (y + 0.5 - half) / half;
+    for (let x = 0; x < size; x++) {
+      const nx = (x + 0.5 - half) / half;
+      const r = Math.hypot(nx, ny);
+      if (r >= 0.99) continue;
+
+      const ang = Math.atan2(ny, nx);
+      const billow = warpedFbm2D(nx * 2.8 + 4.1, ny * 2.8 - 2.3, seed + 13, 1.1, 4);
+      const ridge = ridgedFbm2D(nx * 3.8 - 1.5, ny * 3.8 + 2.7, seed + 59, 4);
+      const radialRay = Math.pow(
+        0.5 + 0.5 * Math.cos(ang * 9 + (billow - 0.5) * 3.2),
+        2.4,
+      );
+
+      // Distorted turbulent radius
+      const rWarp = r - (billow - 0.5) * 0.28 - (ridge - 0.5) * 0.14 - radialRay * 0.06;
+      const mask = smoothstep(0.95, 0.42, r) * smoothstep(0.88, 0.2, rWarp);
+
+      if (mask > 0.02) {
+        // Charred crimson-soot turbulent rim for explosive contrast
+        const smokeMask = smoothstep(0.94, 0.35, rWarp) * smoothstep(0.22, 0.65, r) * (0.45 + 0.55 * billow);
+        c.overBase(x, y, 0.14, 0.04, 0.02, smokeMask * 0.48);
+
+        // Blackbody plasma thermal energy
+        const heat = Math.max(
+          0,
+          (1 - rWarp * 1.08) * 0.85 + ridge * 0.42 * smoothstep(0.9, 0.15, r) + radialRay * 0.16 * (1 - r),
+        );
+        const col = evalColorRamp(
+          [
+            { t: 0.0, c: [0.55, 0.06, 0.02] },
+            { t: 0.32, c: [0.95, 0.25, 0.03] },
+            { t: 0.62, c: [1.0, 0.62, 0.08] },
+            { t: 0.84, c: [1.0, 0.92, 0.45] },
+            { t: 1.0, c: [1.0, 0.99, 0.92] },
+          ],
+          Math.min(1, heat),
+        );
+        c.addLight(x, y, col[0], col[1], col[2], mask * (0.85 + heat * 1.45));
+      }
+
+      // Platinum white-hot detonation core
+      const core = Math.exp(-Math.pow(r / 0.23, 2)) * (0.85 + 0.3 * ridge);
+      if (core > 0.01) {
+        c.addLight(x, y, 1.0, 0.97, 0.86, core * 2.2);
+      }
+    }
+  }
+
+  // Flying radial sparks & molten embers (organic asymmetrical burst, NOT uniform sunburst!)
+  for (let i = 0; i < 18; i++) {
+    const ang = rng() * Math.PI * 2;
+    const r0 = (0.34 + rng() * 0.34) * half;
+    const len = (0.06 + rng() * 0.14) * half;
+    const x1 = half + Math.cos(ang) * r0;
+    const y1 = half + Math.sin(ang) * r0;
+    const x2 = half + Math.cos(ang) * Math.min(half * 0.92, r0 + len);
+    const y2 = half + Math.sin(ang) * Math.min(half * 0.92, r0 + len);
+    c.drawGlowSegment(x1, y1, x2, y2, 0.65, 2.0, [1, 0.96, 0.82], [1, 0.42, 0.04], 0.75 + rng() * 0.65, 0.2);
+  }
+  for (let i = 0; i < 16; i++) {
+    const ang = rng() * Math.PI * 2;
+    const rad = (0.45 + rng() * 0.42) * half;
+    c.splatGlow(half + Math.cos(ang) * rad, half + Math.sin(ang) * rad, 2.0 + rng() * 2.8, [1, 0.78, 0.24], 0.95 + rng() * 0.65, 2.0);
+  }
+
+  return c.toRgbaImage(0.36);
+}
+
+// ----------------------------------------------------------------------------
+// 3. Ground Fire Zone & Scorched Molten Tire Trail (FBM magma cracks + flames)
+// ----------------------------------------------------------------------------
+function renderFireZone(size: number, seed: number): RgbaImage {
+  const c = new HdrCanvas(size, size);
+  const half = size * 0.5;
+  const rng = makeRng(seed * 2711);
+
+  for (let y = 0; y < size; y++) {
+    const ny = (y + 0.5 - half) / half;
+    for (let x = 0; x < size; x++) {
+      const nx = (x + 0.5 - half) / half;
+      const r = Math.hypot(nx, ny);
+      if (r >= 0.99) continue;
+
+      const warped = warpedFbm2D(nx * 3.1 + 1.4, ny * 3.1 + 0.8, seed + 7, 1.05, 4);
+      const cracks = ridgedFbm2D(nx * 4.4 - 2.2, ny * 4.4 + 3.1, seed + 31, 4);
+      const edgeMask = smoothstep(0.95, 0.32, r + (warped - 0.5) * 0.24);
+      if (edgeMask <= 0.01) continue;
+
+      // Dark charred scorch bed beneath the roaring ground fire
+      c.overBase(x, y, 0.09, 0.03, 0.015, edgeMask * 0.68);
+
+      // Glowing lava fissures + billowing flame tongues
+      const flame = Math.pow(Math.max(0, warped * 0.72 + cracks * 0.55 - 0.22), 1.35) * edgeMask;
+      const magmaCrack = Math.pow(cracks, 3.6) * edgeMask;
+      const energy = flame * 1.5 + magmaCrack * 1.8 + Math.exp(-(r * r) / 0.28) * 0.45 * warped;
+      const col = evalColorRamp(
+        [
+          { t: 0.0, c: [0.65, 0.08, 0.02] },
+          { t: 0.35, c: [0.98, 0.32, 0.04] },
+          { t: 0.7, c: [1.0, 0.72, 0.12] },
+          { t: 1.0, c: [1.0, 0.97, 0.75] },
+        ],
+        Math.min(1, energy * 0.72),
+      );
+      c.addLight(x, y, col[0], col[1], col[2], energy * 1.15);
+    }
+  }
+
+  for (let i = 0; i < 30; i++) {
+    const rad = Math.sqrt(rng()) * half * 0.82;
+    const ang = rng() * Math.PI * 2;
+    c.splatGlow(
+      half + Math.cos(ang) * rad,
+      half + Math.sin(ang) * rad,
+      2.2 + rng() * 3.4,
+      i % 2 === 0 ? [1, 0.92, 0.55] : [1, 0.52, 0.08],
+      1.1 + rng() * 0.8,
+      2.0,
+    );
+  }
+  return c.toRgbaImage(0.32);
+}
+
+function renderScorchedTrail(size: number, seed: number): RgbaImage {
+  const c = new HdrCanvas(size, size);
+  const half = size * 0.5;
+  const rng = makeRng(seed * 4111);
+
+  for (let y = 0; y < size; y++) {
+    const ny = (y + 0.5 - half) / half;
+    const vFade = smoothstep(0.98, 0.45, Math.abs(ny));
+    for (let x = 0; x < size; x++) {
+      const nx = (x + 0.5 - half) / half;
+      const hFade = smoothstep(0.96, 0.45, Math.abs(nx));
+      const rFade = vFade * hFade;
+      if (rFade <= 0.005) continue;
+
+      // Dual parallel heavy tire tracks at nx = ±0.34
+      const dTrack = Math.min(Math.abs(nx + 0.34), Math.abs(nx - 0.34));
+      const warp = fbm2D(nx * 4.5, ny * 4.5, seed + 19, 3) - 0.5;
+      const ridge = ridgedFbm2D(nx * 5.2, ny * 6.0, seed + 61, 3);
+      const tread = 0.65 + 0.35 * Math.cos(ny * 26 + Math.sign(nx) * 0.6);
+
+      const trackMask = smoothstep(0.32, 0.04, dTrack + warp * 0.14) * rFade;
+      const centerScorch = smoothstep(0.75, 0.15, Math.hypot(nx, ny * 0.85) + warp * 0.18) * rFade;
+
+      if (centerScorch > 0.02) {
+        c.overBase(x, y, 0.06, 0.04, 0.03, Math.min(0.8, centerScorch * 0.45 + trackMask * 0.58));
+      }
+      if (trackMask > 0.02) {
+        const ember = trackMask * (0.45 + 0.75 * Math.pow(ridge, 2.2)) * tread;
+        const col = evalColorRamp(
+          [
+            { t: 0.0, c: [0.65, 0.12, 0.02] },
+            { t: 0.55, c: [0.98, 0.42, 0.05] },
+            { t: 1.0, c: [1.0, 0.88, 0.35] },
+          ],
+          Math.min(1, ember * 1.15),
+        );
+        c.addLight(x, y, col[0], col[1], col[2], ember * 1.25);
+      }
+    }
+  }
+
+  for (let i = 0; i < 20; i++) {
+    const lane = i % 2 === 0 ? -0.34 : 0.34;
+    const px = half + (lane + (rng() - 0.5) * 0.22) * half;
+    const py = half + (rng() * 1.4 - 0.7) * half;
+    c.splatGlow(px, py, 2 + rng() * 3, [1, 0.76, 0.2], 0.95 + rng() * 0.6, 2.0);
+  }
+  return c.toRgbaImage(0.3);
+}
+
+// ----------------------------------------------------------------------------
+// 4. Real Midpoint-Displacement Fractal Branching Electric Arcs (256×72)
+// ----------------------------------------------------------------------------
+function renderFractalArc(w: number, h: number, seed: number): RgbaImage {
+  const c = new HdrCanvas(w, h);
+  const rng = makeRng(seed * 92821 + 17);
+  const midY = h * 0.5;
+
+  // Main bolt: 5 subdivision levels = 32 jagged fractal segments
+  const mainPts = generateFractalPolyline(10, midY, w - 10, midY, 5, 0.44, rng);
+  // Keep endpoints anchored cleanly & clamp vertical excursion inside frame
+  for (let i = 0; i < mainPts.length; i++) {
+    const t = i / (mainPts.length - 1);
+    const edgeTaper = Math.sin(t * Math.PI);
+    mainPts[i]!.y = midY + (mainPts[i]!.y - midY) * (0.18 + 0.82 * edgeTaper);
+    mainPts[i]!.y = Math.max(10, Math.min(h - 10, mainPts[i]!.y));
+  }
+
+  // Render crisp violet-indigo plasma halo + bright electric cyan sheath + razor white core
+  for (let i = 0; i < mainPts.length - 1; i++) {
+    const a = mainPts[i]!;
+    const b = mainPts[i + 1]!;
+    c.drawGlowSegment(a.x, a.y, b.x, b.y, 1.5, 7.2, [0.42, 0.72, 1.0], [0.56, 0.22, 0.98], 0.68, 1.0, seed + 5);
+    c.drawGlowSegment(a.x, a.y, b.x, b.y, 0.95, 2.7, [1.0, 1.0, 1.0], [0.28, 0.84, 1.0], 1.95, 1.0, 0);
+  }
+
+  // Spawn 3 unmistakable sharp secondary fractal forks (+ 1 fine sub-twig)
+  const forkT = [0.22 + rng() * 0.07, 0.47 + rng() * 0.08, 0.72 + rng() * 0.07];
+  for (let f = 0; f < forkT.length; f++) {
+    const idx = Math.min(mainPts.length - 3, Math.max(3, Math.floor(forkT[f]! * mainPts.length)));
+    const root = mainPts[idx]!;
+    const dirY = (f % 2 === 0 ? 1 : -1) * (root.y > midY ? -1 : 1);
+    const endX = Math.max(18, Math.min(w - 18, root.x + (32 + rng() * 38) * (f === 2 ? -0.75 : 1)));
+    const endY = Math.max(7, Math.min(h - 7, root.y + dirY * (20 + rng() * 14)));
+    const branchPts = generateFractalPolyline(root.x, root.y, endX, endY, 3, 0.42, rng);
+    for (let i = 0; i < branchPts.length - 1; i++) {
+      const bt = i / (branchPts.length - 1);
+      const fade = 1 - bt * 0.74;
+      const a = branchPts[i]!;
+      const b = branchPts[i + 1]!;
+      c.drawGlowSegment(a.x, a.y, b.x, b.y, 0.85 * fade, 4.2 * fade, [1.0, 1.0, 1.0], [0.44, 0.56, 1.0], 1.35 * fade, 0.72);
+    }
+    c.splatGlow(root.x, root.y, 6.5, [0.85, 0.96, 1.0], 1.25, 2.0);
+
+    // Fine sub-twig on middle fork
+    if (f === 1 && branchPts.length > 4) {
+      const subRoot = branchPts[3]!;
+      const subEndX = Math.max(16, Math.min(w - 16, subRoot.x + 18 + rng() * 16));
+      const subEndY = Math.max(6, Math.min(h - 6, subRoot.y - dirY * (10 + rng() * 8)));
+      const twigPts = generateFractalPolyline(subRoot.x, subRoot.y, subEndX, subEndY, 2, 0.36, rng);
+      for (let i = 0; i < twigPts.length - 1; i++) {
+        const a = twigPts[i]!;
+        const b = twigPts[i + 1]!;
+        c.drawGlowSegment(a.x, a.y, b.x, b.y, 0.6, 2.5, [1.0, 1.0, 1.0], [0.35, 0.8, 1.0], 0.95, 0.55);
+      }
+    }
+  }
+
+  // Endpoint discharge sparks
+  c.splatGlow(11, midY, 7.0, [0.82, 0.95, 1.0], 1.3, 2.0);
+  c.splatGlow(w - 11, midY, 7.0, [0.82, 0.95, 1.0], 1.3, 2.0);
+
+  // Smooth horizontal & vertical border feather so stretched arcs NEVER show box edge lines
+  for (let y = 0; y < h; y++) {
+    const vy = smoothstep(0, 5, y) * smoothstep(h - 1, h - 6, y);
+    for (let x = 0; x < w; x++) {
+      const vx = smoothstep(0, 9, x) * smoothstep(w - 1, w - 10, x);
+      const m = vx * vy;
+      if (m < 0.999) {
+        const i = y * w + x;
+        c.emitR[i] = c.emitR[i]! * m;
+        c.emitG[i] = c.emitG[i]! * m;
+        c.emitB[i] = c.emitB[i]! * m;
+      }
+    }
+  }
+
+  return c.toRgbaImage(0.38);
+}
+
+// ----------------------------------------------------------------------------
+// 5. Crystalline Translucent Ice Cage (fx_ice_shell) & Cryo Mist (haz_cryo_mist)
+// ----------------------------------------------------------------------------
+function renderIceShell(size: number, seed: number): RgbaImage {
+  const c = new HdrCanvas(size, size);
+  const half = size * 0.5;
+  const rng = makeRng(seed * 5107);
+
+  // Subtle translucent frost rim aura with CLEAR hollow center so frozen zombie stays sharp!
+  for (let y = 0; y < size; y++) {
+    const ny = (y + 0.5 - half) / half;
+    for (let x = 0; x < size; x++) {
+      const nx = (x + 0.5 - half) / half;
+      const r = Math.hypot(nx, ny);
+      if (r >= 0.98) continue;
+      const frost = ridgedFbm2D(nx * 4.5, ny * 4.5, seed + 17, 3);
+      // Center cavity stays very clear (~0.08..0.14), building up toward rim (r=0.45..0.85)
+      const cavityRing = smoothstep(0.18, 0.56, r) * smoothstep(0.95, 0.52, r);
+      const centerTint = smoothstep(0.65, 0.0, r) * 0.08;
+      const rimFrost = cavityRing * (0.34 + 0.45 * frost);
+      if (rimFrost + centerTint > 0.01) {
+        c.overBase(x, y, 0.14, 0.58, 0.88, Math.min(0.42, rimFrost * 0.52 + centerTint));
+        c.addLight(x, y, 0.55, 0.88, 1.0, rimFrost * 0.62 + Math.pow(frost, 3.8) * cavityRing * 0.55);
+      }
+    }
+  }
+
+  // Draw 10 organic asymmetrical beveled ice crystal spikes forming a crystalline ice prison
+  const spikes: Array<{ ang: number; baseR: number; tipR: number; halfW: number }> = [
+    { ang: -Math.PI * 0.56, baseR: 0.48, tipR: 0.93, halfW: 0.14 },
+    { ang: -Math.PI * 0.31, baseR: 0.50, tipR: 0.84, halfW: 0.12 },
+    { ang: -Math.PI * 0.78, baseR: 0.48, tipR: 0.85, halfW: 0.13 },
+    { ang: -Math.PI * 0.08, baseR: 0.46, tipR: 0.92, halfW: 0.16 },
+    { ang: Math.PI * 1.06, baseR: 0.46, tipR: 0.91, halfW: 0.15 },
+    { ang: Math.PI * 0.17, baseR: 0.40, tipR: 0.95, halfW: 0.20 },
+    { ang: Math.PI * 0.81, baseR: 0.40, tipR: 0.95, halfW: 0.19 },
+    { ang: Math.PI * 0.38, baseR: 0.38, tipR: 0.94, halfW: 0.22 },
+    { ang: Math.PI * 0.62, baseR: 0.38, tipR: 0.93, halfW: 0.21 },
+    { ang: Math.PI * 0.5, baseR: 0.42, tipR: 0.88, halfW: 0.24 },
+  ];
+
+  for (const sp of spikes) {
+    const ca = Math.cos(sp.ang);
+    const sa = Math.sin(sp.ang);
+    const px = -sa;
+    const py = ca;
+    const tipX = half + ca * sp.tipR * half;
+    const tipY = half + sa * sp.tipR * half;
+    const baseX = half + ca * sp.baseR * half;
+    const baseY = half + sa * sp.baseR * half;
+    const len = (sp.tipR - sp.baseR) * half;
+    const hw = sp.halfW * half;
+
+    // Bounding box rasterization of diamond crystal prism with 2 lit/shadow facets
+    const minX = Math.max(0, Math.floor(Math.min(tipX, baseX) - hw - 4));
+    const maxX = Math.min(size - 1, Math.ceil(Math.max(tipX, baseX) + hw + 4));
+    const minY = Math.max(0, Math.floor(Math.min(tipY, baseY) - hw - 4));
+    const maxY = Math.min(size - 1, Math.ceil(Math.max(tipY, baseY) + hw + 4));
+
+    for (let y = minY; y <= maxY; y++) {
+      for (let x = minX; x <= maxX; x++) {
+        const dx = x + 0.5 - baseX;
+        const dy = y + 0.5 - baseY;
+        const u = (dx * ca + dy * sa) / len; // 0 at base, 1 at sharp tip
+        const v = (dx * px + dy * py) / hw;  // -1..1 across crystal width
+        if (u < -0.18 || u > 1.04) continue;
+        // Faceted spear profile: widens to 1.0 at u=0.22, tapers cleanly to 0 at u=1
+        const maxV = u < 0.22 ? smoothstep(-0.18, 0.22, u) : Math.max(0, 1 - (u - 0.22) / 0.78);
+        const absV = Math.abs(v);
+        const edgeDist = (maxV - absV) * hw;
+        if (edgeDist <= -0.8) continue;
+        const cov = smoothstep(-0.8, 0.9, edgeDist);
+
+        // Dual bevel facet shading (left facet icy sky bright, right facet deep glacier blue)
+        const isLit = v < 0;
+        const facetBase: Rgb = isLit ? [0.48, 0.85, 0.99] : [0.06, 0.44, 0.78];
+        const alpha = cov * (0.42 + 0.34 * smoothstep(0.0, 0.5, u));
+        c.overBase(x, y, facetBase[0], facetBase[1], facetBase[2], alpha);
+
+        // Specular spine ridge + crisp crystal rim highlight
+        const ridge = Math.exp(-Math.pow(absV * hw / 1.4, 2)) * cov * (0.55 + 0.55 * u);
+        const rim = Math.exp(-Math.pow(Math.max(0, edgeDist) / 1.6, 2)) * cov * 0.95;
+        c.addLight(x, y, 0.82, 0.96, 1.0, ridge * 0.9 + rim * 0.75 + (isLit ? 0.16 * cov : 0));
+      }
+    }
+
+    // Optical crystal star glint near sharp tip
+    if (rng() > 0.25) {
+      c.splatStarGlint(tipX, tipY, 4.5 + rng() * 4.5, [0.9, 0.98, 1.0], 0.9 + rng() * 0.5, sp.ang);
+    }
+  }
+
+  // Delicate frost crack lines across outer shell (leaving center crisp)
+  for (let k = 0; k < 5; k++) {
+    const a1 = (k / 5) * Math.PI * 2 + 0.3;
+    const a2 = a1 + 0.85;
+    c.drawGlowSegment(
+      half + Math.cos(a1) * half * 0.45,
+      half + Math.sin(a1) * half * 0.45,
+      half + Math.cos(a2) * half * 0.58,
+      half + Math.sin(a2) * half * 0.58,
+      0.55,
+      1.8,
+      [0.95, 0.99, 1.0],
+      [0.35, 0.82, 1.0],
+      0.55,
+    );
+  }
+
+  return c.toRgbaImage(0.28);
+}
+
+function renderCryoMist(size: number, seed: number): RgbaImage {
+  const c = new HdrCanvas(size, size);
+  const half = size * 0.5;
+  const rng = makeRng(seed * 6131);
+
+  for (let y = 0; y < size; y++) {
+    const ny = (y + 0.5 - half) / half;
+    for (let x = 0; x < size; x++) {
+      const nx = (x + 0.5 - half) / half;
+      const r = Math.hypot(nx, ny);
+      if (r >= 0.99) continue;
+
+      const swirl = Math.atan2(ny, nx) + r * 1.4;
+      const sx = Math.cos(swirl) * r * 2.8;
+      const sy = Math.sin(swirl) * r * 2.8;
+      const vapor = warpedFbm2D(sx + 3.2, sy - 1.9, seed + 23, 1.15, 4);
+      const crystalWeb = ridgedFbm2D(nx * 5.0, ny * 5.0, seed + 67, 3);
+      const env = smoothstep(0.96, 0.25, r + (vapor - 0.5) * 0.22);
+      if (env <= 0.01) continue;
+
+      // Soft arctic vapor veil
+      c.overBase(x, y, 0.08, 0.42, 0.72, env * vapor * 0.42);
+      const mistLight = env * (vapor * 0.68 + Math.pow(crystalWeb, 3.5) * 0.55);
+      const col = lerpRgb([0.22, 0.72, 0.98], [0.88, 0.97, 1.0], Math.min(1, vapor * 0.8 + (1 - r) * 0.35));
+      c.addLight(x, y, col[0], col[1], col[2], mistLight);
+    }
+  }
+
+  // Twinkling frost crystals & star glints suspended in the cold vapor
+  for (let i = 0; i < 24; i++) {
+    const rad = Math.sqrt(rng()) * half * 0.8;
+    const ang = rng() * Math.PI * 2;
+    c.splatStarGlint(
+      half + Math.cos(ang) * rad,
+      half + Math.sin(ang) * rad,
+      3.5 + rng() * 5.5,
+      [0.88, 0.97, 1.0],
+      0.85 + rng() * 0.65,
+      rng() * Math.PI,
+    );
+  }
+  return c.toRgbaImage(0.28);
+}
+
+// ----------------------------------------------------------------------------
+// 6. High-Velocity Razor Tracer Needles & Elemental Warheads (Zero Jellybeans!)
+// ----------------------------------------------------------------------------
+function renderTracerNeedle(
+  w: number,
+  h: number,
+  outer: Rgb,
+  mid: Rgb,
+  core: Rgb,
+  opts: { pulseRing?: boolean; dualHelix?: boolean; seed?: number } = {},
+): RgbaImage {
+  const c = new HdrCanvas(w, h);
+  const cx = w * 0.5;
+  const seed = opts.seed ?? 101;
+
+  for (let y = 0; y < h; y++) {
+    // v = 0 at leading tip, 1 at trailing tail (clean top margin so tip never clips)
+    const v = (y + 0.5) / h;
+    const headFade = smoothstep(0.06, 0.16, v);
+    const tailFade = Math.pow(Math.max(0, 1 - Math.max(0, v - 0.14) / 0.82), 1.7);
+    const axial = headFade * tailFade;
+    if (axial <= 0.002) continue;
+
+    // Sharp spearhead width envelope: razor tip -> tight core -> sleek tapering plasma wake
+    const spearEnv = v < 0.2 ? smoothstep(0.06, 0.2, v) : Math.max(0.22, 1 - (v - 0.2) * 0.88);
+    const coreHalfW = (1.55 * spearEnv + 0.4) * (w / 32);
+    const sheathHalfW = (3.8 * spearEnv + 1.2) * (w / 32);
+    const haloHalfW = (8.5 * spearEnv + 2.4) * (w / 32);
+
+    for (let x = 0; x < w; x++) {
+      const dx = x + 0.5 - cx;
+      const adx = Math.abs(dx);
+
+      if (opts.dualHelix) {
+        // Intertwined Frost (cyan) + Fire (orange) twin plasma strands around a white-hot razor filament
+        const phase = v * Math.PI * 3.2;
+        const amp = (w * 0.19) * smoothstep(0.1, 0.28, v) * smoothstep(0.95, 0.42, v);
+        const iceX = -Math.sin(phase) * amp;
+        const fireX = Math.sin(phase) * amp;
+        const dIce = Math.abs(dx - iceX);
+        const dFire = Math.abs(dx - fireX);
+
+        const iceBeam = Math.exp(-(dIce * dIce) / (2 * 2.5 * 2.5)) * axial;
+        const fireBeam = Math.exp(-(dFire * dFire) / (2 * 2.5 * 2.5)) * axial;
+        const iceHalo = Math.exp(-(dIce * dIce) / (2 * 6.8 * 6.8)) * axial * 0.46;
+        const fireHalo = Math.exp(-(dFire * dFire) / (2 * 6.8 * 6.8)) * axial * 0.46;
+        const centerNeedle = Math.exp(-(adx * adx) / (2 * 1.55 * 1.55)) * Math.pow(axial, 0.78) * 1.65;
+
+        c.addLight(x, y, 0.22, 0.78, 1.0, iceBeam * 1.45 + iceHalo);
+        c.addLight(x, y, 1.0, 0.46, 0.08, fireBeam * 1.45 + fireHalo);
+        c.addLight(x, y, 1.0, 1.0, 1.0, centerNeedle + (iceBeam + fireBeam) * 0.35);
+        continue;
+      }
+
+      const wakeNoise = v > 0.2 ? 0.8 + 0.35 * noise2D(x * 0.22, y * 0.18, seed) : 1.0;
+      const coreVal = Math.exp(-(adx * adx) / (2 * coreHalfW * coreHalfW)) * Math.pow(axial, 0.75);
+      const sheathVal = Math.exp(-(adx * adx) / (2 * sheathHalfW * sheathHalfW)) * axial * wakeNoise;
+      const haloVal = Math.exp(-(adx * adx) / (2 * haloHalfW * haloHalfW)) * axial * 0.46;
+
+      c.addLight(x, y, outer[0], outer[1], outer[2], haloVal * 1.1);
+      c.addLight(x, y, mid[0], mid[1], mid[2], sheathVal * 1.15);
+      c.addLight(x, y, core[0], core[1], core[2], coreVal * 2.1);
+
+      if (opts.pulseRing) {
+        // Subtle supersonic Mach shock collar near tip for Pulse Carbine
+        const shockDist = Math.abs(v - 0.22 - adx * 0.0045);
+        const collar = Math.exp(-Math.pow(shockDist / 0.028, 2)) * Math.exp(-(adx * adx) / (2 * 8.5 * 8.5));
+        if (collar > 0.02) {
+          c.addLight(x, y, 0.55, 0.96, 1.0, collar * 1.05);
+        }
+      }
+    }
+  }
+
+  // Blinding spear-tip glint
+  c.splatGlow(cx, h * 0.14, w * 0.24, core, 1.5, 2.0);
+  return c.toRgbaImage(0.35);
+}
+
+function renderThermobaricWarhead(w: number, h: number, seed: number): RgbaImage {
+  const c = new HdrCanvas(w, h);
+  const cx = w * 0.5;
+  const rng = makeRng(seed * 3137);
+
+  for (let y = 0; y < h; y++) {
+    const v = (y + 0.5) / h;
+    for (let x = 0; x < w; x++) {
+      const dx = (x + 0.5 - cx) / (w * 0.5); // -1..1
+      const adx = Math.abs(dx);
+
+      // 1. Roaring turbulent FBM flame exhaust plume trailing behind warhead (v = 0.36..0.97)
+      if (v > 0.22) {
+        const pv = (v - 0.22) / 0.76;
+        const turb = warpedFbm2D(dx * 3.0 + 1.1, v * 5.2, seed + 19, 0.85, 3);
+        const plumeW = 0.22 + 0.42 * smoothstep(0.0, 0.35, pv) * smoothstep(1.0, 0.25, pv);
+        const pFade = smoothstep(0.0, 0.18, pv) * Math.pow(Math.max(0, 1 - pv), 1.35);
+        const radial = Math.exp(-Math.pow(adx / Math.max(0.08, plumeW + (turb - 0.5) * 0.18), 2));
+        const flame = radial * pFade * (0.65 + 0.75 * turb);
+        if (flame > 0.01) {
+          const fCol = evalColorRamp(
+            [
+              { t: 0.0, c: [0.85, 0.12, 0.02] },
+              { t: 0.45, c: [1.0, 0.45, 0.05] },
+              { t: 0.8, c: [1.0, 0.86, 0.28] },
+              { t: 1.0, c: [1.0, 0.99, 0.9] },
+            ],
+            Math.min(1, flame * 0.9),
+          );
+          c.addLight(x, y, fCol[0], fCol[1], fCol[2], flame * 1.45);
+        }
+      }
+
+      // 2. Aerodynamic bow-shock plasma cone wrapping the glowing warhead (v = 0.05..0.52)
+      if (v >= 0.04 && v <= 0.56) {
+        const wv = (v - 0.07) / 0.38; // 0 at tip, 1 at thruster nozzle
+        const bowW = 0.08 + Math.sqrt(Math.max(0, wv)) * 0.54;
+        const bowGlow = Math.exp(-Math.pow(adx / bowW, 2)) * smoothstep(0.04, 0.12, v) * smoothstep(0.56, 0.34, v);
+        c.addLight(x, y, 1.0, 0.42, 0.06, bowGlow * 0.92);
+
+        // Sleek streamlined plasma-wrapped thermobaric warhead (pointed ogive -> tapered tail)
+        if (wv >= 0 && wv <= 1.02) {
+          const bodyHalfW =
+            wv < 0.42
+              ? Math.pow(wv / 0.42, 0.72) * 0.27
+              : 0.27 * (1 - Math.pow((wv - 0.42) / 0.62, 1.35) * 0.55);
+          const edge = (bodyHalfW - adx) * (w * 0.5);
+          if (edge > -0.8) {
+            const cov = smoothstep(-0.8, 0.9, edge);
+            const cyl = Math.sqrt(Math.max(0, 1 - Math.pow(dx / Math.max(0.05, bodyHalfW), 2)));
+            // Glowing magma-gold warhead core with crimson-ember side armor
+            const br = 0.75 * (0.45 + 0.55 * cyl);
+            const bg = 0.26 * (0.35 + 0.65 * cyl);
+            const bb = 0.05 * cyl;
+            c.overBase(x, y, br, bg, bb, cov * 0.9);
+            const tipHeat = Math.exp(-Math.pow(wv / 0.45, 2)) * cyl * cov;
+            const spineHeat = Math.exp(-Math.pow(adx / 0.11, 2)) * cov * (1 - wv * 0.35);
+            c.addLight(x, y, 1.0, 0.78, 0.26, spineHeat * 1.15);
+            c.addLight(x, y, 1.0, 0.95, 0.72, tipHeat * 1.95);
+          }
+        }
+      }
+    }
+  }
+
+  // Trailing glowing fiery ember specks in exhaust wake
+  for (let i = 0; i < 10; i++) {
+    const sx = cx + (rng() - 0.5) * w * 0.36;
+    const sy = h * (0.48 + rng() * 0.38);
+    c.splatGlow(sx, sy, 2.2 + rng() * 2.4, [1, 0.86, 0.32], 1.15, 2.0);
+  }
+  c.splatGlow(cx, h * 0.14, w * 0.22, [1.0, 0.96, 0.82], 1.5, 2.0);
+  return c.toRgbaImage(0.35);
+}
+
+function renderDryIceLance(w: number, h: number, seed: number): RgbaImage {
+  const c = new HdrCanvas(w, h);
+  const cx = w * 0.5;
+  const rng = makeRng(seed * 5903);
+
+  for (let y = 0; y < h; y++) {
+    const v = (y + 0.5) / h;
+    for (let x = 0; x < w; x++) {
+      const dx = (x + 0.5 - cx) / (w * 0.5);
+      const adx = Math.abs(dx);
+
+      // Trailing shimmering cryo-frost wake (v = 0.28..0.96)
+      if (v > 0.22) {
+        const mist = warpedFbm2D(dx * 3.2, v * 4.8, seed + 13, 0.9, 3);
+        const wakeEnv = smoothstep(0.22, 0.42, v) * Math.pow(Math.max(0, 1 - (v - 0.22) / 0.76), 1.45);
+        const rad = Math.exp(-Math.pow(adx / (0.28 + 0.28 * mist), 2));
+        c.addLight(x, y, 0.35, 0.84, 1.0, rad * wakeEnv * (0.45 + 0.65 * mist));
+      }
+
+      // Razor faceted crystal spearhead (v = 0.04..0.68)
+      if (v >= 0.03 && v <= 0.72) {
+        const u = (v - 0.05) / 0.62;
+        const aura = Math.exp(-Math.pow(adx / 0.44, 2)) * smoothstep(0.03, 0.16, v) * smoothstep(0.72, 0.42, v);
+        c.addLight(x, y, 0.18, 0.72, 1.0, aura * 0.55);
+
+        if (u >= 0 && u <= 1.02) {
+          // Sharp diamond spear with subtle secondary barb flare at u=0.58
+          let maxW = u < 0.36 ? (u / 0.36) * 0.42 : (1 - (u - 0.36) / 0.64) * 0.42;
+          if (u > 0.48 && u < 0.72) {
+            const barb = Math.sin(((u - 0.48) / 0.24) * Math.PI) * 0.14;
+            maxW += barb;
+          }
+          const edge = (maxW - adx) * (w * 0.5);
+          if (edge > -0.8) {
+            const cov = smoothstep(-0.8, 0.9, edge);
+            // Crisp beveled left/right crystal facets
+            const isLit = dx < 0;
+            const col: Rgb = isLit ? [0.68, 0.94, 1.0] : [0.08, 0.52, 0.88];
+            c.overBase(x, y, col[0], col[1], col[2], cov * 0.88);
+            const spine = Math.exp(-Math.pow(adx / 0.065, 2)) * cov * (1.2 - u * 0.45);
+            const rim = Math.exp(-Math.pow(Math.max(0, edge) / 1.5, 2)) * cov * 0.95;
+            c.addLight(x, y, 0.9, 0.98, 1.0, spine * 1.4 + rim * 0.85 + (isLit ? cov * 0.22 : 0));
+          }
+        }
+      }
+    }
+  }
+
+  // Crisp optical ice sparkle glints along tip & frosty wake
+  c.splatStarGlint(cx, h * 0.11, 8.5, [0.95, 0.99, 1.0], 1.5, 0);
+  for (let i = 0; i < 8; i++) {
+    c.splatStarGlint(
+      cx + (rng() - 0.5) * w * 0.46,
+      h * (0.42 + rng() * 0.48),
+      3.0 + rng() * 4.0,
+      [0.82, 0.96, 1.0],
+      0.95,
+      rng() * Math.PI,
+    );
+  }
+  return c.toRgbaImage(0.32);
+}
+
+function renderWindBlade(w: number, h: number, seed: number): RgbaImage {
+  const c = new HdrCanvas(w, h);
+  const cx = w * 0.5;
+
+  for (let y = 0; y < h; y++) {
+    const v = (y + 0.5) / h; // 0 = front/top, 1 = back/bottom
+    for (let x = 0; x < w; x++) {
+      const nx = (x + 0.5 - cx) / (w * 0.48); // -1..1
+      const anx = Math.abs(nx);
+      if (anx > 1.04) continue;
+
+      // Swept crescent curve: leading arc bows up at center, wingtips sweep backward
+      const leadY = 0.14 + 0.56 * Math.pow(anx, 1.85);
+      const depth = v - leadY;
+      const tipFade = smoothstep(0.98, 0.68, anx) * smoothstep(0.96, 0.72, v);
+      if (tipFade <= 0.005) continue;
+
+      const turb = fbm2D(nx * 4.2 + 2.0, v * 5.0, seed + 11, 3);
+      // Razor-sharp blinding leading edge
+      const bladeThickness = 0.16 * (1 - anx * 0.55) + 0.03;
+      if (depth > -0.1 && depth < 0.78) {
+        const frontHalo = Math.exp(-Math.pow(depth / 0.075, 2)) * tipFade;
+        const body =
+          depth >= 0
+            ? Math.exp(-Math.pow(depth / (bladeThickness * 1.45), 1.6)) * tipFade * (0.78 + 0.4 * turb)
+            : Math.exp(-Math.pow(depth / 0.05, 2)) * tipFade * 0.65;
+        // Turbulent emerald slipstream behind concave edge
+        const wake =
+          depth > 0.04
+            ? Math.exp(-Math.pow((depth - 0.04) / 0.36, 1.35)) * tipFade * (0.4 + 0.85 * turb) * smoothstep(0.98, 0.62, v)
+            : 0;
+
+        c.addLight(x, y, 0.04, 0.76, 0.52, wake * 0.95 + body * 0.65);
+        c.addLight(x, y, 0.32, 0.98, 0.78, body * 1.15);
+        c.addLight(x, y, 0.94, 1.0, 0.98, frontHalo * 1.85);
+      }
+    }
+  }
+
+  // Wingtip air-shear streaks (kept softly inside vertical bounds)
+  c.drawGlowSegment(w * 0.1, h * 0.64, w * 0.07, h * 0.86, 0.75, 2.2, [0.85, 1, 0.95], [0.1, 0.85, 0.58], 1.0, 0.15);
+  c.drawGlowSegment(w * 0.9, h * 0.64, w * 0.93, h * 0.86, 0.75, 2.2, [0.85, 1, 0.95], [0.1, 0.85, 0.58], 1.0, 0.15);
+  return c.toRgbaImage(0.32);
+}
+
+// ----------------------------------------------------------------------------
+// 7. Volumetric Muzzle Flashes, Shockwave Ring, Ball Lightning, Status & Beams
+// ----------------------------------------------------------------------------
+function renderMuzzleFlash(w: number, h: number, variant: number): RgbaImage {
+  const c = new HdrCanvas(w, h);
+  const cx = w * 0.5;
+  const cy = h * 0.78; // anchor matches {x: 0.5, y: 0.78}
+  const rng = makeRng(variant === 0 ? 1117 : 2239);
+  const tilt = variant === 0 ? -0.05 : 0.08;
+
+  // Main supersonic forward plasma lance + 2 compensator side jets
+  const jets = [
+    { ang: -Math.PI * 0.5 + tilt, len: h * 0.72, coreW: 4.8, glowW: 13.5, pow: 1.85 },
+    { ang: -Math.PI * 0.5 + tilt - 0.66, len: h * (variant === 0 ? 0.36 : 0.42), coreW: 2.6, glowW: 8.5, pow: 1.25 },
+    { ang: -Math.PI * 0.5 + tilt + 0.64, len: h * (variant === 0 ? 0.42 : 0.34), coreW: 2.6, glowW: 8.5, pow: 1.25 },
+    { ang: -Math.PI * 0.5 + tilt - 1.18, len: h * 0.22, coreW: 1.8, glowW: 5.5, pow: 0.85 },
+    { ang: -Math.PI * 0.5 + tilt + 1.16, len: h * 0.22, coreW: 1.8, glowW: 5.5, pow: 0.85 },
+  ];
+
+  // Broad warm volumetric flash bloom
+  c.splatGlow(cx, cy - h * 0.16, w * 0.46, [1.0, 0.54, 0.12], 0.95, 2.2);
+
+  for (const j of jets) {
+    const ex = cx + Math.cos(j.ang) * j.len;
+    const ey = cy + Math.sin(j.ang) * j.len;
+    c.drawGlowSegment(cx, cy, ex, ey, j.coreW, j.glowW, [1.0, 0.99, 0.9], [1.0, 0.58, 0.12], j.pow, 0.12, 300 + variant * 17);
+  }
+  c.splatGlow(cx, cy - 6, 15, [1.0, 1.0, 0.94], 2.2, 1.8);
+
+  // Hot micro-sparks spraying from barrel
+  for (let i = 0; i < 8; i++) {
+    const a = -Math.PI * 0.5 + (rng() - 0.5) * 1.4;
+    const r0 = 12 + rng() * 18;
+    const r1 = r0 + 8 + rng() * 16;
+    c.drawGlowSegment(
+      cx + Math.cos(a) * r0,
+      cy + Math.sin(a) * r0,
+      cx + Math.cos(a) * r1,
+      cy + Math.sin(a) * r1,
+      0.7,
+      1.9,
+      [1, 1, 0.9],
+      [1, 0.65, 0.15],
+      1.1,
+      0.2,
+    );
+  }
+  return c.toRgbaImage(0.36);
+}
+
+function renderShockwaveRing(size: number, seed: number): RgbaImage {
+  const c = new HdrCanvas(size, size);
+  const half = size * 0.5;
+  for (let y = 0; y < size; y++) {
+    const ny = (y + 0.5 - half) / half;
+    for (let x = 0; x < size; x++) {
+      const nx = (x + 0.5 - half) / half;
+      const r = Math.hypot(nx, ny);
+      if (r >= 0.99 || r < 0.32) continue;
+      const ang = Math.atan2(ny, nx);
+      const turb = fbm2D(Math.cos(ang) * 3.5 + 2, Math.sin(ang) * 3.5 - 1, seed, 3);
+      const ridge = ridgedFbm2D(nx * 5.0, ny * 5.0, seed + 29, 3);
+
+      // Sharp leading white-hot compression front at r ≈ 0.87 + turbulent inner trailing wake
+      const dFront = r - (0.86 + (turb - 0.5) * 0.035);
+      const front = Math.exp(-Math.pow(dFront / (dFront > 0 ? 0.038 : 0.062), 2));
+      const trail =
+        r < 0.86
+          ? smoothstep(0.46, 0.84, r) * smoothstep(0.92, 0.78, r) * (0.35 + 0.7 * ridge) * 0.68
+          : 0;
+      const val = front * 1.75 + trail;
+      if (val > 0.004) {
+        c.addLight(x, y, 1.0, 1.0, 1.0, val);
+      }
+    }
+  }
+  return c.toRgbaImage(0.3);
+}
+
+function renderBallLightning(size: number, seed: number): RgbaImage {
+  const c = new HdrCanvas(size, size);
+  const half = size * 0.5;
+  const rng = makeRng(seed * 7331);
+
+  for (let y = 0; y < size; y++) {
+    const ny = (y + 0.5 - half) / half;
+    for (let x = 0; x < size; x++) {
+      const nx = (x + 0.5 - half) / half;
+      const r = Math.hypot(nx, ny);
+      if (r >= 0.99) continue;
+      const plasma = warpedFbm2D(nx * 3.5, ny * 3.5, seed + 5, 1.1, 4);
+      const outer = Math.exp(-Math.pow(r / 0.58, 2)) * (0.65 + 0.55 * plasma) * smoothstep(0.98, 0.65, r);
+      const inner = Math.exp(-Math.pow(r / 0.28, 2));
+      c.addLight(x, y, 0.62, 0.25, 1.0, outer * 0.95);
+      c.addLight(x, y, 0.25, 0.82, 1.0, outer * 0.65 + inner * 1.1);
+      c.addLight(x, y, 1.0, 1.0, 1.0, Math.exp(-Math.pow(r / 0.16, 2)) * 2.2);
+    }
+  }
+
+  // 6 fractal plasma arcs crackling outward inside sphere
+  for (let k = 0; k < 6; k++) {
+    const a = (k / 6) * Math.PI * 2 + rng() * 0.35;
+    const endR = half * (0.66 + rng() * 0.24);
+    const pts = generateFractalPolyline(half, half, half + Math.cos(a) * endR, half + Math.sin(a) * endR, 3, 0.42, rng);
+    for (let i = 0; i < pts.length - 1; i++) {
+      const fade = 1 - (i / pts.length) * 0.55;
+      c.drawGlowSegment(pts[i]!.x, pts[i]!.y, pts[i + 1]!.x, pts[i + 1]!.y, 1.0 * fade, 4.2 * fade, [1, 1, 1], [0.45, 0.78, 1], 1.45 * fade, 0.7);
+    }
+  }
+  return c.toRgbaImage(0.36);
+}
+
+function renderBurnOverlay(size: number, seed: number): RgbaImage {
+  const c = new HdrCanvas(size, size);
+  const half = size * 0.5;
+  const rng = makeRng(seed * 2089);
+
+  for (let y = 0; y < size; y++) {
+    const ny = (y + 0.5) / size; // 0 top, 1 bottom
+    for (let x = 0; x < size; x++) {
+      const nx = (x + 0.5 - half) / half; // -1..1
+      const flameWidth = 0.28 + 0.48 * smoothstep(0.08, 0.85, ny);
+      const warp = warpedFbm2D(nx * 2.8, ny * 3.6 - 1.5, seed, 1.0, 4);
+      const ridge = ridgedFbm2D(nx * 4.2, ny * 4.2, seed + 37, 3);
+      const envX = Math.exp(-Math.pow(nx / Math.max(0.12, flameWidth + (warp - 0.5) * 0.28), 2));
+      const envY = smoothstep(0.06, 0.44, ny + (warp - 0.5) * 0.3) * smoothstep(0.95, 0.72, ny);
+      const density = envX * envY * (0.48 + 0.85 * warp + 0.38 * ridge);
+      if (density <= 0.03) continue;
+      const col = evalColorRamp(
+        [
+          { t: 0.0, c: [0.85, 0.14, 0.02] },
+          { t: 0.45, c: [1.0, 0.46, 0.05] },
+          { t: 0.82, c: [1.0, 0.88, 0.32] },
+          { t: 1.0, c: [1.0, 0.99, 0.88] },
+        ],
+        Math.min(1, density * 0.72),
+      );
+      c.addLight(x, y, col[0], col[1], col[2], density * 1.15);
+    }
+  }
+  for (let i = 0; i < 10; i++) {
+    c.splatGlow(half + (rng() - 0.5) * size * 0.55, size * (0.12 + rng() * 0.55), 2.5 + rng() * 2.5, [1, 0.85, 0.3], 1.2, 2.0);
+  }
+  return c.toRgbaImage(0.32);
+}
+
+function renderShockOverlay(size: number, seed: number): RgbaImage {
+  const c = new HdrCanvas(size, size);
+  const half = size * 0.5;
+  const rng = makeRng(seed * 8191);
+
+  // 4 mini fractal lightning arcs orbiting around the shocked zombie (hollow center)
+  for (let k = 0; k < 4; k++) {
+    const a1 = (k / 4) * Math.PI * 2 + 0.15;
+    const a2 = a1 + Math.PI * 0.42;
+    const r1 = half * (0.64 + rng() * 0.16);
+    const r2 = half * (0.66 + rng() * 0.16);
+    const pts = generateFractalPolyline(
+      half + Math.cos(a1) * r1,
+      half + Math.sin(a1) * r1,
+      half + Math.cos(a2) * r2,
+      half + Math.sin(a2) * r2,
+      3,
+      0.42,
+      rng,
+    );
+    for (let i = 0; i < pts.length - 1; i++) {
+      c.drawGlowSegment(pts[i]!.x, pts[i]!.y, pts[i + 1]!.x, pts[i + 1]!.y, 0.95, 4.4, [1, 1, 1], [0.62, 0.36, 1.0], 1.45);
+    }
+    c.splatStarGlint(pts[2]!.x, pts[2]!.y, 5.5, [0.82, 0.95, 1.0], 1.0, a1);
+  }
+  return c.toRgbaImage(0.34);
+}
+
+function renderBossShield(size: number): RgbaImage {
+  const c = new HdrCanvas(size, size);
+  const half = size * 0.5;
+  const hexScale = 10.5;
+  const sqrt3 = Math.sqrt(3);
+
+  for (let y = 0; y < size; y++) {
+    const ny = (y + 0.5 - half) / half;
+    for (let x = 0; x < size; x++) {
+      const nx = (x + 0.5 - half) / half;
+      const r = Math.hypot(nx, ny);
+      if (r >= 0.98) continue;
+
+      // Spherical Fresnel energy rim: crystal-clear center, intense holographic rim
+      const sphereR = Math.min(1, r / 0.91);
+      const fresnel = Math.pow(sphereR, 3.2) * smoothstep(0.97, 0.89, r);
+      const outerBloom = Math.exp(-Math.pow((r - 0.9) / 0.045, 2));
+
+      // Procedural hexagonal grid mapped onto curved sphere surface
+      const z = Math.sqrt(Math.max(0.05, 1 - sphereR * sphereR));
+      const sx = (nx / (0.65 + 0.35 * z)) * hexScale;
+      const sy = (ny / (0.65 + 0.35 * z)) * hexScale;
+      const q = (2 / 3) * sx;
+      const rr = (-1 / 3) * sx + (sqrt3 / 3) * sy;
+      const s = -q - rr;
+      let rq = Math.round(q);
+      let rrr = Math.round(rr);
+      let rs = Math.round(s);
+      const dq = Math.abs(rq - q);
+      const dr = Math.abs(rrr - rr);
+      const ds = Math.abs(rs - s);
+      if (dq > dr && dq > ds) rq = -rrr - rs;
+      else if (dr > ds) rrr = -rq - rs;
+      const hcx = 1.5 * rq;
+      const hcy = sqrt3 * (rrr + rq * 0.5);
+      const hx = Math.abs(sx - hcx);
+      const hy = Math.abs(sy - hcy);
+      const hexDist = Math.max(hx, hx * 0.5 + hy * (sqrt3 * 0.5));
+      const hexLine = smoothstep(0.76, 0.87, hexDist) * (0.14 + 0.86 * fresnel);
+
+      // Subtle top-left specular crescent highlight
+      const spec = Math.exp(-Math.pow(Math.hypot(nx + 0.42, ny + 0.45) / 0.34, 2)) * 0.55 * smoothstep(0.95, 0.72, r);
+      const val = fresnel * 0.82 + outerBloom * 1.35 + hexLine * 0.55 + spec;
+      if (val > 0.005) {
+        c.addLight(x, y, 0.25, 0.82, 1.0, fresnel * 0.85 + hexLine * 0.65);
+        c.addLight(x, y, 0.86, 0.97, 1.0, outerBloom * 1.45 + spec * 0.9);
+      }
+    }
+  }
+  return c.toRgbaImage(0.32);
+}
+
+function renderSoftGlow(size: number): RgbaImage {
+  const c = new HdrCanvas(size, size);
+  const half = size * 0.5;
+  for (let y = 0; y < size; y++) {
+    const ny = (y + 0.5 - half) / half;
+    for (let x = 0; x < size; x++) {
+      const nx = (x + 0.5 - half) / half;
+      const r = Math.hypot(nx, ny);
+      if (r >= 0.99) continue;
+      // Silky Gaussian + smooth radial cutoff (zero banding, zero edge clipping)
+      const g = Math.exp(-r * r * 4.4) * smoothstep(0.98, 0.55, r);
+      const outA = Math.min(1, g);
+      c.overBase(x, y, 1, 1, 1, outA);
+    }
+  }
+  return c.toRgbaImage(0);
+}
+
+function renderShadowEllipse(w: number, h: number): RgbaImage {
+  const c = new HdrCanvas(w, h);
+  const rx = w * 0.48;
+  const ry = h * 0.46;
+  const cx = w * 0.5;
+  const cy = h * 0.5;
+  for (let y = 0; y < h; y++) {
+    const ny = (y + 0.5 - cy) / ry;
+    for (let x = 0; x < w; x++) {
+      const nx = (x + 0.5 - cx) / rx;
+      const r = Math.hypot(nx, ny);
+      if (r >= 1) continue;
+      const a = 0.76 * Math.exp(-r * r * 2.35) * smoothstep(1.0, 0.58, r);
+      c.overBase(x, y, 0.015, 0.025, 0.05, a);
+    }
+  }
+  return c.toRgbaImage(0);
+}
+
+function renderEnergyBeam(w: number, h: number, orbital: boolean, seed: number): RgbaImage {
+  const c = new HdrCanvas(w, h);
+  const cx = w * 0.5;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const nx = Math.abs(x + 0.5 - cx) / (w * 0.5);
+      if (nx >= 0.99) continue;
+      const turb = 0.84 + 0.32 * ridgedFbm2D(nx * 4.5, y * 0.06, seed, 3);
+      const edgeFade = smoothstep(0.99, 0.75, nx);
+      const outer = Math.exp(-Math.pow(nx / 0.52, 2)) * edgeFade * turb;
+      const mid = Math.exp(-Math.pow(nx / 0.28, 2)) * edgeFade;
+      const core = Math.exp(-Math.pow(nx / 0.12, 2)) * edgeFade;
+      if (orbital) {
+        c.addLight(x, y, 0.72, 0.25, 0.96, outer * 0.9);
+        c.addLight(x, y, 1.0, 0.78, 0.32, mid * 1.25);
+        c.addLight(x, y, 1.0, 1.0, 1.0, core * 2.2);
+      } else {
+        c.addLight(x, y, 0.95, 0.32, 0.68, outer * 1.05);
+        c.addLight(x, y, 1.0, 0.68, 0.88, mid * 1.15);
+        c.addLight(x, y, 1.0, 1.0, 1.0, core * 2.2);
+      }
+    }
+  }
+  return c.toRgbaImage(0.34);
+}
+
+function renderBeamCap(size: number, seed: number): RgbaImage {
+  const c = new HdrCanvas(size, size);
+  const half = size * 0.5;
+  for (let y = 0; y < size; y++) {
+    const ny = (y + 0.5 - half) / half;
+    for (let x = 0; x < size; x++) {
+      const nx = (x + 0.5 - half) / half;
+      const r = Math.hypot(nx, ny);
+      if (r >= 0.98) continue;
+      const turb = 0.8 + 0.35 * fbm2D(nx * 4.0, ny * 4.0, seed, 3);
+      const outer = Math.exp(-Math.pow(r / 0.54, 2)) * smoothstep(0.98, 0.62, r) * turb;
+      const core = Math.exp(-Math.pow(r / 0.22, 2));
+      c.addLight(x, y, 0.98, 0.42, 0.74, outer * 1.15);
+      c.addLight(x, y, 1.0, 1.0, 1.0, core * 2.2);
+    }
+  }
+  return c.toRgbaImage(0.35);
+}
+
+function renderOrdnanceBomb(
+  w: number,
+  h: number,
+  bodyCol: Rgb,
+  bandCol: Rgb,
+  glowCol: Rgb,
+): RgbaImage {
+  const c = new HdrCanvas(w, h);
+  const cx = w * 0.5;
+  const cy = h * 0.56;
+  c.splatGlow(cx, cy, w * 0.48, glowCol, 0.72, 2.2);
+
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const px = x + 0.5;
+      const py = y + 0.5;
+      // Tail stabilizer fins at top (bomb drops downward or faces velocity)
+      if (py >= 5 && py <= 18) {
+        const finW = 3 + ((py - 5) / 13) * 10;
+        if (Math.abs(px - cx) <= finW) {
+          const sh = 0.55 + 0.45 * (1 - Math.abs(px - cx) / finW);
+          c.overBase(x, y, 0.28 * sh, 0.34 * sh, 0.42 * sh, 0.96);
+        }
+      }
+      // Shaded ovoid bomb casing
+      const ex = (px - cx) / 12.5;
+      const ey = (py - cy) / 18.5;
+      const er = Math.hypot(ex, ey);
+      if (er <= 1.06) {
+        const cov = smoothstep(1.06, 0.92, er);
+        const nz = Math.sqrt(Math.max(0, 1 - Math.min(1, er * er)));
+        const diff = 0.36 + 0.64 * Math.max(0, -ex * 0.42 - ey * 0.32 + nz * 0.85);
+        const spec = Math.pow(Math.max(0, -ex * 0.5 - ey * 0.4 + nz * 0.78), 10);
+        const isBand = Math.abs(py - (cy - 2)) < 3.6;
+        const base = isBand ? bandCol : bodyCol;
+        c.overBase(x, y, base[0] * diff + spec * 0.5, base[1] * diff + spec * 0.5, base[2] * diff + spec * 0.5, cov);
+        if (isBand) {
+          c.addLight(x, y, glowCol[0], glowCol[1], glowCol[2], cov * nz * 0.75);
+        }
+      }
+    }
+  }
+  c.splatGlow(cx, cy + 12, 5.5, [1, 0.98, 0.9], 1.1, 2.0);
+  return c.toRgbaImage(0.3);
+}
+
+function renderEnemySpit(size: number, seed: number): RgbaImage {
+  const c = new HdrCanvas(size, size);
+  const half = size * 0.5;
+  for (let y = 0; y < size; y++) {
+    const ny = (y + 0.5 - half) / half;
+    for (let x = 0; x < size; x++) {
+      const nx = (x + 0.5 - half) / half;
+      const r = Math.hypot(nx, ny);
+      if (r >= 0.98) continue;
+      const blob = fbm2D(nx * 3.5 + 1.2, ny * 3.5 - 0.8, seed, 3);
+      const rEff = r + (blob - 0.5) * 0.16;
+      const halo = Math.exp(-Math.pow(r / 0.56, 2)) * smoothstep(0.96, 0.6, r);
+      c.addLight(x, y, 0.45, 0.86, 0.1, halo * 0.78);
+      if (rEff < 0.58) {
+        const cov = smoothstep(0.58, 0.46, rEff);
+        const inner = Math.exp(-Math.pow(r / 0.32, 2));
+        c.overBase(x, y, 0.25, 0.58, 0.06, cov * 0.92);
+        c.addLight(x, y, 0.78, 1.0, 0.35, cov * (0.35 + inner * 1.1));
+      }
+    }
+  }
+  c.splatGlow(half - 4, half - 4, 5.5, [0.95, 1.0, 0.78], 1.15, 2.0);
+  return c.toRgbaImage(0.28);
+}
+
+function renderEnemyVolt(size: number, seed: number): RgbaImage {
+  const c = new HdrCanvas(size, size);
+  const half = size * 0.5;
+  const rng = makeRng(seed * 4871);
+  for (let y = 0; y < size; y++) {
+    const ny = (y + 0.5 - half) / half;
+    for (let x = 0; x < size; x++) {
+      const nx = (x + 0.5 - half) / half;
+      const r = Math.hypot(nx, ny);
+      if (r >= 0.98) continue;
+      const halo = Math.exp(-Math.pow(r / 0.52, 2)) * smoothstep(0.96, 0.6, r);
+      const core = Math.exp(-Math.pow(r / 0.22, 2));
+      c.addLight(x, y, 0.72, 0.2, 0.98, halo * 1.15);
+      c.addLight(x, y, 1.0, 0.82, 1.0, core * 2.0);
+    }
+  }
+  for (let k = 0; k < 4; k++) {
+    const a = (k / 4) * Math.PI * 2 + 0.4;
+    const pts = generateFractalPolyline(half, half, half + Math.cos(a) * half * 0.78, half + Math.sin(a) * half * 0.78, 2, 0.4, rng);
+    for (let i = 0; i < pts.length - 1; i++) {
+      c.drawGlowSegment(pts[i]!.x, pts[i]!.y, pts[i + 1]!.x, pts[i + 1]!.y, 0.8, 3.0, [1, 1, 1], [0.85, 0.4, 1], 1.35, 0.6);
+    }
+  }
+  return c.toRgbaImage(0.34);
+}
+
+function renderParticlesAndBasics(): AtlasEntrySpec[] {
+  // Glowing molten ember particle
+  const ember = new HdrCanvas(32, 32);
+  ember.splatGlow(16, 16, 14, [1.0, 0.92, 0.72], 1.15, 2.4);
+  ember.splatGlow(16, 16, 6.5, [1.0, 1.0, 1.0], 1.8, 1.8);
+
+  // Faceted crystalline shard particle (white-tinted so Pixi tint works cleanly!)
+  const shard = new HdrCanvas(32, 32);
+  for (let y = 0; y < 32; y++) {
+    for (let x = 0; x < 32; x++) {
+      const nx = (x + 0.5 - 16) / 13;
+      const ny = (y + 0.5 - 16) / 14;
+      const d = Math.abs(nx) * 1.25 + Math.abs(ny + nx * 0.18);
+      if (d <= 1.06) {
+        const cov = smoothstep(1.06, 0.88, d);
+        const lit = nx < 0 ? 1.0 : 0.72;
+        shard.overBase(x, y, lit, lit, 1.0, cov * 0.92);
+        const ridge = Math.exp(-Math.pow(nx / 0.16, 2)) * cov;
+        shard.addLight(x, y, 1, 1, 1, ridge * 0.95);
+      }
+    }
+  }
+
+  // Sharp luminous tapered spark streak
+  const spark = new HdrCanvas(48, 16);
+  spark.drawGlowSegment(5, 8, 43, 8, 1.4, 4.2, [1, 1, 1], [1, 0.96, 0.9], 1.7, 0.3);
+
+  // Billowing FBM volumetric smoke puff
+  const smoke = new HdrCanvas(64, 64);
+  for (let y = 0; y < 64; y++) {
+    const ny = (y + 0.5 - 32) / 30;
+    for (let x = 0; x < 64; x++) {
+      const nx = (x + 0.5 - 32) / 30;
+      const r = Math.hypot(nx, ny);
+      if (r >= 0.98) continue;
+      const puff = warpedFbm2D(nx * 2.5 + 3.1, ny * 2.5 - 1.4, 709, 0.85, 4);
+      const a = smoothstep(0.96, 0.25, r + (puff - 0.5) * 0.34) * (0.42 + 0.52 * puff) * 0.78;
+      const shade = 0.72 + 0.24 * puff - ny * 0.1;
+      smoke.overBase(x, y, shade, shade, shade + 0.03, a);
+    }
+  }
+
+  // Solid 16×16 white pixel
+  const pw = new Uint8Array(16 * 16 * 4);
+  pw.fill(255);
+
+  return [
+    { name: 'fx_particle_ember', w: 32, h: 32, image: ember.toRgbaImage(0.3) },
+    { name: 'fx_particle_shard', w: 32, h: 32, image: shard.toRgbaImage(0.25) },
+    { name: 'fx_particle_spark', w: 48, h: 16, image: spark.toRgbaImage(0.32) },
+    { name: 'fx_particle_smoke', w: 64, h: 64, image: smoke.toRgbaImage(0) },
+    { name: 'pixel_white', w: 16, h: 16, image: { w: 16, h: 16, data: pw } },
+  ];
+}
+
+// ----------------------------------------------------------------------------
+// 8. NEW 2.5D Battlefield Detail Textures: Scorch Decal, Frost Decal, Shell Casing
+// ----------------------------------------------------------------------------
+function renderDecalScorch(size: number, seed: number): RgbaImage {
+  const c = new HdrCanvas(size, size);
+  const half = size * 0.5;
+  const rng = makeRng(seed * 6421);
+
+  // Irregular FBM-warped charred soot blast mark with radial scorch rays
+  for (let y = 0; y < size; y++) {
+    const ny = (y + 0.5 - half) / half;
+    for (let x = 0; x < size; x++) {
+      const nx = (x + 0.5 - half) / half;
+      const r = Math.hypot(nx, ny);
+      if (r >= 0.98) continue;
+
+      const ang = Math.atan2(ny, nx);
+      const blastRay = Math.pow(0.5 + 0.5 * Math.cos(ang * 11 + noise2D(nx * 3, ny * 3, seed) * 2.5), 2.0);
+      const sootFbm = warpedFbm2D(nx * 3.4 + 2.2, ny * 3.4 - 1.8, seed + 17, 0.95, 4);
+      const pit = Math.exp(-Math.pow(r / 0.36, 2));
+      const stain = smoothstep(0.94, 0.2, r + (sootFbm - 0.5) * 0.28 - blastRay * 0.14);
+
+      const alpha = Math.min(0.88, pit * 0.72 + stain * (0.48 + 0.34 * sootFbm));
+      if (alpha > 0.01) {
+        const charcoal = 0.04 + 0.05 * sootFbm * (1 - pit * 0.7);
+        c.overBase(x, y, charcoal * 1.15, charcoal * 0.98, charcoal * 0.88, alpha);
+      }
+
+      // Faint cooling ember glow deep inside the center crater fissures
+      if (r < 0.42) {
+        const crack = ridgedFbm2D(nx * 6.0, ny * 6.0, seed + 71, 3);
+        const ember = Math.pow(crack, 5.2) * Math.exp(-Math.pow(r / 0.28, 2));
+        if (ember > 0.04) {
+          c.addLight(x, y, 0.98, 0.34, 0.04, ember * 1.15);
+        }
+      }
+    }
+  }
+
+  // 7 jagged charred asphalt fracture lines radiating from blast crater
+  for (let k = 0; k < 7; k++) {
+    const a = (k / 7) * Math.PI * 2 + (rng() - 0.5) * 0.35;
+    const endR = half * (0.58 + rng() * 0.32);
+    const pts = generateFractalPolyline(half, half, half + Math.cos(a) * endR, half + Math.sin(a) * endR, 3, 0.26, rng);
+    for (let i = 0; i < pts.length - 1; i++) {
+      const a0 = pts[i]!;
+      const b0 = pts[i + 1]!;
+      const fade = 1 - i / pts.length;
+      const minX = Math.max(0, Math.floor(Math.min(a0.x, b0.x) - 3));
+      const maxX = Math.min(size - 1, Math.ceil(Math.max(a0.x, b0.x) + 3));
+      const minY = Math.max(0, Math.floor(Math.min(a0.y, b0.y) - 3));
+      const maxY = Math.min(size - 1, Math.ceil(Math.max(a0.y, b0.y) + 3));
+      for (let py = minY; py <= maxY; py++) {
+        for (let px = minX; px <= maxX; px++) {
+          const { dist } = distToSegment(px + 0.5, py + 0.5, a0.x, a0.y, b0.x, b0.y);
+          const crackW = 1.6 * fade + 0.5;
+          if (dist < crackW + 1.2) {
+            const cov = smoothstep(crackW + 1.2, crackW * 0.2, dist) * fade * 0.92;
+            c.overBase(px, py, 0.02, 0.02, 0.025, cov);
+          }
+        }
+      }
+    }
+  }
+  return c.toRgbaImage(0.24);
+}
+
+function renderDecalFrost(size: number, seed: number): RgbaImage {
+  const c = new HdrCanvas(size, size);
+  const half = size * 0.5;
+  const rng = makeRng(seed * 7703);
+
+  // Translucent hoarfrost crystal bed on asphalt
+  for (let y = 0; y < size; y++) {
+    const ny = (y + 0.5 - half) / half;
+    for (let x = 0; x < size; x++) {
+      const nx = (x + 0.5 - half) / half;
+      const r = Math.hypot(nx, ny);
+      if (r >= 0.98) continue;
+
+      const frost = warpedFbm2D(nx * 3.8 + 1.5, ny * 3.8 - 2.1, seed + 13, 0.9, 4);
+      const crystal = ridgedFbm2D(nx * 5.6, ny * 5.6, seed + 47, 3);
+      const mask = smoothstep(0.94, 0.24, r + (frost - 0.5) * 0.26);
+      if (mask <= 0.01) continue;
+
+      const iceAlpha = mask * (0.26 + 0.36 * frost) * (0.65 + 0.35 * Math.exp(-r * r * 1.4));
+      c.overBase(x, y, 0.32, 0.72, 0.95, iceAlpha);
+      c.addLight(x, y, 0.62, 0.92, 1.0, mask * Math.pow(crystal, 3.0) * 0.65);
+    }
+  }
+
+  // 8 branching white-cyan crystalline ice fracture cracks radiating from freeze center
+  for (let k = 0; k < 8; k++) {
+    const a = (k / 8) * Math.PI * 2 + (rng() - 0.5) * 0.28;
+    const endR = half * (0.62 + rng() * 0.28);
+    const pts = generateFractalPolyline(half, half, half + Math.cos(a) * endR, half + Math.sin(a) * endR, 3, 0.25, rng);
+    for (let i = 0; i < pts.length - 1; i++) {
+      const fade = 1 - (i / pts.length) * 0.65;
+      c.drawGlowSegment(
+        pts[i]!.x,
+        pts[i]!.y,
+        pts[i + 1]!.x,
+        pts[i + 1]!.y,
+        0.75 * fade,
+        2.4 * fade,
+        [0.95, 0.99, 1.0],
+        [0.32, 0.8, 1.0],
+        0.95 * fade,
+        0.75,
+      );
+    }
+    // Delicate side frost fork
+    if (pts.length > 4) {
+      const root = pts[3]!;
+      const fa = a + (k % 2 === 0 ? 0.55 : -0.55);
+      c.drawGlowSegment(
+        root.x,
+        root.y,
+        root.x + Math.cos(fa) * 14,
+        root.y + Math.sin(fa) * 14,
+        0.55,
+        1.8,
+        [0.9, 0.98, 1.0],
+        [0.38, 0.82, 1.0],
+        0.72,
+        0.4,
+      );
+    }
+  }
+
+  for (let i = 0; i < 12; i++) {
+    const rad = Math.sqrt(rng()) * half * 0.72;
+    const ang = rng() * Math.PI * 2;
+    c.splatStarGlint(half + Math.cos(ang) * rad, half + Math.sin(ang) * rad, 3.5 + rng() * 3.5, [0.92, 0.99, 1.0], 0.85, rng() * Math.PI);
+  }
+  return c.toRgbaImage(0.28);
+}
+
+function renderShellCasing(w: number, h: number): RgbaImage {
+  const c = new HdrCanvas(w, h);
+  const cy = h * 0.5;
+  for (let y = 0; y < h; y++) {
+    const py = y + 0.5;
+    for (let x = 0; x < w; x++) {
+      const px = x + 0.5;
+      // Cartridge spans x = 3..21: extractor rim at 3..5.5, neck groove 5.5..7, brass cylinder 7..20.5
+      if (px < 2.2 || px > w - 2.2) continue;
+      const isRim = px < 5.6;
+      const isGroove = px >= 5.6 && px < 7.0;
+      const isNeck = px > w - 5.2;
+      const halfThick = isRim ? 3.5 : isGroove ? 2.5 : isNeck ? 2.75 : 3.25;
+      const dy = (py - cy) / halfThick;
+      const ady = Math.abs(dy);
+      if (ady > 1.18) continue;
+
+      const edgeX = Math.min(px - 2.2, w - 2.2 - px);
+      const cov = smoothstep(1.18, 0.85, ady) * smoothstep(0, 1.1, edgeX);
+      // Cylindrical metallic brass gradient: dark bronze underside -> rich gold -> razor white-gold highlight band
+      const spec = Math.exp(-Math.pow((dy + 0.36) / 0.24, 2));
+      const midGold = Math.exp(-Math.pow((dy + 0.05) / 0.65, 2));
+      const shadowMul = isGroove ? 0.55 : isNeck ? 0.82 : 1.0;
+
+      const r = Math.min(1, (0.34 + 0.58 * midGold + 0.45 * spec) * shadowMul);
+      const g = Math.min(1, (0.2 + 0.48 * midGold + 0.45 * spec) * shadowMul);
+      const b = Math.min(1, (0.04 + 0.1 * midGold + 0.36 * spec) * shadowMul);
+      c.overBase(x, y, r, g, b, cov);
+      if (spec > 0.35) {
+        c.addLight(x, y, 1.0, 0.96, 0.72, spec * cov * 0.55);
+      }
+    }
+  }
+  return c.toRgbaImage(0.2);
+}
+
+// ============================================================================
+// High-Craft Light-Painted VFX Sprites (Volumetric Pixel FBM + Fractal Engine)
 // ============================================================================
 
 const INK = '#131722';
@@ -283,1783 +2799,284 @@ function svgWrap(w: number, h: number, body: string, defs = ''): string {
 </svg>`;
 }
 
-// ============================================================================
-// 1. 10 Monsters × 4 Animated Frames (Original Q-Chibi Sci-Fi Wasteland)
-// ============================================================================
-
-function makeWalkerFrame(f: number): SpriteSpec {
-  const legL = [4, -4, -3, 5][f]!;
-  const legR = [-4, 5, 4, -3][f]!;
-  const bob = [0, -3, 0, -2][f]!;
-  const armL = [-10, 6, 12, -4][f]!;
-  const armR = [10, -6, -10, 6][f]!;
-  const tilt = [-3, 2, 3, -2][f]!;
-  const eyeGlow = [0.85, 1.0, 0.9, 0.78][f]!;
-
-  const defs = `
-    <linearGradient id="wSkin" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#8eb87a"/><stop offset="65%" stop-color="#628955"/><stop offset="100%" stop-color="#43613b"/>
-    </linearGradient>
-    <linearGradient id="wSuit" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#8b5a3c"/><stop offset="100%" stop-color="#523322"/>
-    </linearGradient>
-    <radialGradient id="wEye" cx="50%" cy="50%" r="50%">
-      <stop offset="0%" stop-color="#fff9c4"/><stop offset="55%" stop-color="#facc15"/><stop offset="100%" stop-color="#ca8a04" stop-opacity="0"/>
-    </radialGradient>`;
-
-  const body = `
-  <g transform="translate(48, ${50 + bob}) rotate(${tilt})">
-    <!-- Legs -->
-    <g transform="translate(-11, ${20 + legL})">
-      <rect x="-7" y="0" width="14" height="17" rx="6" fill="#3a3330" stroke="${INK}" stroke-width="3.2"/>
-      <rect x="-8" y="10" width="16" height="8" rx="4" fill="#262220" stroke="${INK}" stroke-width="3"/>
-    </g>
-    <g transform="translate(11, ${20 + legR})">
-      <rect x="-7" y="0" width="14" height="17" rx="6" fill="#3a3330" stroke="${INK}" stroke-width="3.2"/>
-      <rect x="-8" y="10" width="16" height="8" rx="4" fill="#262220" stroke="${INK}" stroke-width="3"/>
-    </g>
-    <!-- Back reaching arms -->
-    <g transform="translate(-22, 4) rotate(${armL})">
-      <rect x="-8" y="-5" width="14" height="24" rx="6" fill="url(#wSkin)" stroke="${INK}" stroke-width="3.2"/>
-      <path d="M-8,12 L6,12 L6,18 Q0,22 -8,18 Z" fill="#4f7245" stroke="${INK}" stroke-width="2.6"/>
-    </g>
-    <g transform="translate(22, 4) rotate(${armR})">
-      <rect x="-6" y="-5" width="14" height="24" rx="6" fill="url(#wSkin)" stroke="${INK}" stroke-width="3.2"/>
-      <path d="M-6,12 L8,12 L8,18 Q0,22 -6,18 Z" fill="#4f7245" stroke="${INK}" stroke-width="2.6"/>
-    </g>
-    <!-- Tattered Rust Jumpsuit Torso -->
-    <rect x="-18" y="-2" width="36" height="28" rx="11" fill="url(#wSuit)" stroke="${INK}" stroke-width="3.5"/>
-    <path d="M-16,12 Q0,18 16,12 L15,24 Q0,27 -15,24 Z" fill="#3d2417" opacity="0.55"/>
-    <!-- Hazard chest strap -->
-    <path d="M-15,0 L12,24" stroke="#d97706" stroke-width="4.5" stroke-linecap="round"/>
-    <path d="M-15,0 L12,24" stroke="${INK}" stroke-width="1.5" stroke-dasharray="4 4"/>
-    <!-- Big Q-Chibi Head -->
-    <rect x="-24" y="-36" width="48" height="39" rx="17" fill="url(#wSkin)" stroke="${INK}" stroke-width="3.6"/>
-    <!-- Cel shadow under chin -->
-    <path d="M-21,-8 Q0,4 21,-8 L19,-1 Q0,6 -19,-1 Z" fill="#344e2e" opacity="0.5"/>
-    <!-- Rim light -->
-    <path d="M-16,-31 Q0,-35 16,-30" fill="none" stroke="#c5e8b0" stroke-width="3" stroke-linecap="round" opacity="0.7"/>
-    <!-- Cracked Scrap Helmet -->
-    <path d="M-25,-20 C-25,-42 25,-42 25,-20 L21,-17 Q0,-23 -21,-17 Z" fill="#64748b" stroke="${INK}" stroke-width="3.4"/>
-    <path d="M-18,-31 Q-4,-37 12,-33" fill="none" stroke="#cbd5e1" stroke-width="2.8" stroke-linecap="round" opacity="0.65"/>
-    <path d="M4,-37 L8,-26 L14,-29" fill="none" stroke="${INK}" stroke-width="2.4" stroke-linejoin="round"/>
-    <!-- Glowing toxic eyes -->
-    <circle cx="-10" cy="-13" r="9" fill="url(#wEye)" opacity="${eyeGlow}"/>
-    <circle cx="10" cy="-13" r="9" fill="url(#wEye)" opacity="${eyeGlow}"/>
-    <ellipse cx="-10" cy="-13" rx="4.5" ry="5" fill="#fef08a" stroke="${INK}" stroke-width="2.2"/>
-    <ellipse cx="10" cy="-13" rx="4.5" ry="5" fill="#fef08a" stroke="${INK}" stroke-width="2.2"/>
-    <circle cx="-9" cy="-13" r="1.6" fill="${INK}"/>
-    <circle cx="11" cy="-13" r="1.6" fill="${INK}"/>
-    <!-- Snarl mouth -->
-    <path d="M-9,-3 Q0,-6 9,-3 Q6,2 -6,2 Z" fill="#2b171b" stroke="${INK}" stroke-width="2.2"/>
-    <rect x="-5" y="-4" width="3.5" height="3" fill="#e5e7eb"/>
-    <rect x="2" y="-4" width="3.5" height="3" fill="#e5e7eb"/>
-  </g>`;
-  return { name: `walker_${f}`, w: 96, h: 96, svg: svgWrap(96, 96, body, defs) };
-}
-
-function makeRunnerFrame(f: number): SpriteSpec {
-  // 4-frame bounding leap cycle
-  const yOff = [2, -6, -9, 3][f]!;
-  const stretchY = [0.94, 1.08, 1.04, 0.92][f]!;
-  const stretchX = [1.06, 0.94, 0.96, 1.08][f]!;
-  const pawFront = [-4, 10, 14, -2][f]!;
-  const pawBack = [8, -8, -10, 6][f]!;
-
-  const defs = `
-    <linearGradient id="rHide" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#9b3d4a"/><stop offset="60%" stop-color="#6b2330"/><stop offset="100%" stop-color="#41121c"/>
-    </linearGradient>
-    <radialGradient id="rEye" cx="50%" cy="50%" r="50%">
-      <stop offset="0%" stop-color="#fff"/><stop offset="45%" stop-color="#ff2e4d"/><stop offset="100%" stop-color="#ff2e4d" stop-opacity="0"/>
-    </radialGradient>`;
-
-  const body = `
-  <g transform="translate(48, ${50 + yOff}) scale(${stretchX}, ${stretchY})">
-    <!-- Rear paws -->
-    <ellipse cx="-18" cy="${18 + pawBack}" rx="8" ry="12" fill="#4d1924" stroke="${INK}" stroke-width="3.2"/>
-    <ellipse cx="18" cy="${18 + pawBack}" rx="8" ry="12" fill="#4d1924" stroke="${INK}" stroke-width="3.2"/>
-    <!-- Hunched feral torso + dorsal bone spikes -->
-    <ellipse cx="0" cy="4" rx="22" ry="20" fill="url(#rHide)" stroke="${INK}" stroke-width="3.5"/>
-    <polygon points="0,-24 -7,-12 7,-12" fill="#e2d9c8" stroke="${INK}" stroke-width="2.6"/>
-    <polygon points="-13,-18 -18,-6 -6,-8" fill="#d4c7b0" stroke="${INK}" stroke-width="2.4"/>
-    <polygon points="13,-18 18,-6 6,-8" fill="#d4c7b0" stroke="${INK}" stroke-width="2.4"/>
-    <!-- Front clawed paws -->
-    <g transform="translate(-16, ${20 + pawFront})">
-      <ellipse cx="0" cy="0" rx="8" ry="11" fill="#822f3c" stroke="${INK}" stroke-width="3.2"/>
-      <path d="M-5,8 L-6,14 M0,9 L0,15 M5,8 L6,14" stroke="#f1f5f9" stroke-width="2.4" stroke-linecap="round"/>
-    </g>
-    <g transform="translate(16, ${20 + pawFront})">
-      <ellipse cx="0" cy="0" rx="8" ry="11" fill="#822f3c" stroke="${INK}" stroke-width="3.2"/>
-      <path d="M-5,8 L-6,14 M0,9 L0,15 M5,8 L6,14" stroke="#f1f5f9" stroke-width="2.4" stroke-linecap="round"/>
-    </g>
-    <!-- Feral Hound Head (forward-facing prowling) -->
-    <path d="M-23,-14 L-28,-32 L-11,-22 L11,-22 L28,-32 L23,-14 C25,4 14,15 0,15 C-14,15 -25,4 -23,-14 Z" fill="url(#rHide)" stroke="${INK}" stroke-width="3.5" stroke-linejoin="round"/>
-    <path d="M-15,-16 Q0,-22 15,-16" fill="none" stroke="#d97280" stroke-width="2.6" stroke-linecap="round" opacity="0.65"/>
-    <!-- Cyber muzzle band -->
-    <path d="M-14,0 L14,0 L10,12 Q0,16 -10,12 Z" fill="#2d1118" stroke="${INK}" stroke-width="2.6"/>
-    <polygon points="-8,2 -5,9 -2,2" fill="#f8fafc"/>
-    <polygon points="8,2 5,9 2,2" fill="#f8fafc"/>
-    <!-- Glowing predator eyes -->
-    <circle cx="-10" cy="-6" r="8" fill="url(#rEye)"/>
-    <circle cx="10" cy="-6" r="8" fill="url(#rEye)"/>
-    <polygon points="-16,-9 -5,-5 -13,-2" fill="#ff5470" stroke="${INK}" stroke-width="1.8"/>
-    <polygon points="16,-9 5,-5 13,-2" fill="#ff5470" stroke="${INK}" stroke-width="1.8"/>
-  </g>`;
-  return { name: `runner_${f}`, w: 96, h: 96, svg: svgWrap(96, 96, body, defs) };
-}
-
-function makeRiotShieldFrame(f: number): SpriteSpec {
-  const stompY = [0, -3, 1, -2][f]!;
-  const legL = [4, -3, -2, 3][f]!;
-  const legR = [-3, 4, 3, -2][f]!;
-  const shieldY = [0, -2, 2, -1][f]!;
-
-  const defs = `
-    <linearGradient id="rsSteel" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#94a3b8"/><stop offset="45%" stop-color="#64748b"/><stop offset="100%" stop-color="#334155"/>
-    </linearGradient>
-    <linearGradient id="rsArmor" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#475569"/><stop offset="100%" stop-color="#1e293b"/>
-    </linearGradient>`;
-
-  const body = `
-  <g transform="translate(56, ${56 + stompY})">
-    <!-- Heavy boots -->
-    <rect x="-24" y="${24 + legL}" width="18" height="20" rx="6" fill="#1e293b" stroke="${INK}" stroke-width="3.5"/>
-    <rect x="6" y="${24 + legR}" width="18" height="20" rx="6" fill="#1e293b" stroke="${INK}" stroke-width="3.5"/>
-    <!-- Hulking Armored Body -->
-    <rect x="-32" y="-12" width="64" height="40" rx="14" fill="url(#rsArmor)" stroke="${INK}" stroke-width="3.8"/>
-    <!-- Shoulder Pauldrons -->
-    <ellipse cx="-30" cy="-6" rx="12" ry="15" fill="#64748b" stroke="${INK}" stroke-width="3.5"/>
-    <ellipse cx="30" cy="-6" rx="12" ry="15" fill="#64748b" stroke="${INK}" stroke-width="3.5"/>
-    <!-- Riot Helmet Head -->
-    <rect x="-22" y="-42" width="44" height="36" rx="14" fill="url(#rsArmor)" stroke="${INK}" stroke-width="3.6"/>
-    <rect x="-18" y="-30" width="36" height="14" rx="5" fill="#0f172a" stroke="${INK}" stroke-width="2.6"/>
-    <rect x="-12" y="-26" width="9" height="6" rx="2" fill="#f59e0b"/>
-    <rect x="3" y="-26" width="9" height="6" rx="2" fill="#f59e0b"/>
-    <path d="M-16,-38 Q0,-43 16,-38" fill="none" stroke="#94a3b8" stroke-width="3" stroke-linecap="round"/>
-    <!-- Massive Riveted Blast Door Shield in Front -->
-    <g transform="translate(0, ${8 + shieldY})">
-      <rect x="-36" y="-22" width="72" height="50" rx="10" fill="url(#rsSteel)" stroke="${INK}" stroke-width="4"/>
-      <!-- Bevel & Inner Panel -->
-      <rect x="-29" y="-15" width="58" height="36" rx="6" fill="#475569" stroke="${INK}" stroke-width="2.4"/>
-      <!-- Hazard Chevron Strip -->
-      <clipPath id="hzClip${f}"><rect x="-29" y="7" width="58" height="13" rx="3"/></clipPath>
-      <g clip-path="url(#hzClip${f})">
-        <rect x="-32" y="6" width="64" height="16" fill="#eab308"/>
-        <path d="M-34,22 L-18,6 L-8,6 L-24,22 Z M-12,22 L4,6 L14,6 L-2,22 Z M10,22 L26,6 L36,6 L20,22 Z" fill="#18181b"/>
-      </g>
-      <!-- Cracked Viewport Slot -->
-      <rect x="-18" y="-10" width="36" height="11" rx="3" fill="#0f172a" stroke="${INK}" stroke-width="2.4"/>
-      <path d="M-14,-7 L-4,-2 M8,-8 L14,-3" stroke="#38bdf8" stroke-width="2" opacity="0.7"/>
-      <!-- Steel Rivets -->
-      <circle cx="-30" cy="-16" r="2.5" fill="#cbd5e1" stroke="${INK}" stroke-width="1.4"/>
-      <circle cx="30" cy="-16" r="2.5" fill="#cbd5e1" stroke="${INK}" stroke-width="1.4"/>
-      <circle cx="-30" cy="22" r="2.5" fill="#cbd5e1" stroke="${INK}" stroke-width="1.4"/>
-      <circle cx="30" cy="22" r="2.5" fill="#cbd5e1" stroke="${INK}" stroke-width="1.4"/>
-      <!-- Rim glint -->
-      <path d="M-30,-19 L28,-19" stroke="#e2e8f0" stroke-width="2.4" stroke-linecap="round" opacity="0.7"/>
-    </g>
-  </g>`;
-  return { name: `riot_shield_${f}`, w: 112, h: 112, svg: svgWrap(112, 112, body, defs) };
-}
-
-function makeSpitterFrame(f: number): SpriteSpec {
-  const sacScale = [0.95, 1.07, 1.13, 1.0][f]!;
-  const bob = [0, -2, -4, 1][f]!;
-  const jawOpen = [2, 5, 9, 4][f]!;
-  const legL = [3, -3, 2, -2][f]!;
-  const legR = [-3, 3, -2, 2][f]!;
-
-  const defs = `
-    <radialGradient id="spSac" cx="40%" cy="35%" r="60%">
-      <stop offset="0%" stop-color="#d9f99d"/><stop offset="50%" stop-color="#84cc16"/><stop offset="100%" stop-color="#3f6212"/>
-    </radialGradient>
-    <linearGradient id="spBody" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#4d6b53"/><stop offset="100%" stop-color="#273c2e"/>
-    </linearGradient>`;
-
-  const body = `
-  <g transform="translate(48, ${50 + bob})">
-    <!-- Pulsing Dorsal Acid Sacs -->
-    <g transform="scale(${sacScale})">
-      <circle cx="-18" cy="-16" r="14" fill="url(#spSac)" stroke="${INK}" stroke-width="3.2"/>
-      <circle cx="18" cy="-16" r="14" fill="url(#spSac)" stroke="${INK}" stroke-width="3.2"/>
-      <circle cx="0" cy="-24" r="13" fill="url(#spSac)" stroke="${INK}" stroke-width="3.2"/>
-      <circle cx="-21" cy="-20" r="3.5" fill="#ecfccb" opacity="0.8"/>
-      <circle cx="15" cy="-20" r="3.5" fill="#ecfccb" opacity="0.8"/>
-    </g>
-    <!-- Legs -->
-    <rect x="-15" y="${18 + legL}" width="12" height="17" rx="5" fill="#233529" stroke="${INK}" stroke-width="3"/>
-    <rect x="3" y="${18 + legR}" width="12" height="17" rx="5" fill="#233529" stroke="${INK}" stroke-width="3"/>
-    <!-- Hunched Torso -->
-    <ellipse cx="0" cy="8" rx="21" ry="18" fill="url(#spBody)" stroke="${INK}" stroke-width="3.4"/>
-    <!-- Biohazard Bib -->
-    <ellipse cx="0" cy="11" rx="11" ry="8" fill="#84cc16" opacity="0.55"/>
-    <!-- Head with Gas Mask Snout -->
-    <ellipse cx="0" cy="-12" rx="20" ry="18" fill="url(#spBody)" stroke="${INK}" stroke-width="3.5"/>
-    <!-- Glowing green visor eyes -->
-    <circle cx="-9" cy="-15" r="6" fill="#a3e635" stroke="${INK}" stroke-width="2.4"/>
-    <circle cx="9" cy="-15" r="6" fill="#a3e635" stroke="${INK}" stroke-width="2.4"/>
-    <circle cx="-10" cy="-16" r="2" fill="#f7fee7"/>
-    <circle cx="8" cy="-16" r="2" fill="#f7fee7"/>
-    <!-- Spitting Acid Maw -->
-    <ellipse cx="0" cy="${-1 + jawOpen * 0.35}" rx="10" ry="${5 + jawOpen * 0.55}" fill="#1a2e05" stroke="${INK}" stroke-width="2.8"/>
-    <circle cx="0" cy="${1 + jawOpen * 0.45}" r="${3.5 + jawOpen * 0.3}" fill="#bef264"/>
-    ${f === 2 ? `<circle cx="0" cy="16" r="4" fill="#a3e635" stroke="${INK}" stroke-width="1.8"/>` : ''}
-  </g>`;
-  return { name: `spitter_${f}`, w: 96, h: 96, svg: svgWrap(96, 96, body, defs) };
-}
-
-function makeBomberFrame(f: number): SpriteSpec {
-  const pulse = [0.95, 1.06, 1.14, 1.02][f]!;
-  const coreColor = ['#fb923c', '#f97316', '#fef08a', '#ef4444'][f]!;
-  const legL = [5, -5, 5, -4][f]!;
-  const legR = [-5, 5, -5, 4][f]!;
-  const tilt = [-4, 4, -3, 3][f]!;
-
-  const defs = `
-    <radialGradient id="bmGlow" cx="50%" cy="50%" r="50%">
-      <stop offset="0%" stop-color="#fef08a"/><stop offset="45%" stop-color="${coreColor}"/><stop offset="100%" stop-color="#dc2626" stop-opacity="0"/>
-    </radialGradient>
-    <linearGradient id="bmDrum" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#991b1b"/><stop offset="50%" stop-color="#ef4444"/><stop offset="100%" stop-color="#7f1d1d"/>
-    </linearGradient>`;
-
-  const body = `
-  <g transform="translate(52, 54) rotate(${tilt})">
-    <!-- Unstable Radiation Aura -->
-    <circle cx="0" cy="4" r="${38 * pulse}" fill="url(#bmGlow)" opacity="0.55"/>
-    <!-- Frantic Running Legs -->
-    <rect x="-17" y="${22 + legL}" width="13" height="19" rx="6" fill="#27272a" stroke="${INK}" stroke-width="3.2"/>
-    <rect x="4" y="${22 + legR}" width="13" height="19" rx="6" fill="#27272a" stroke="${INK}" stroke-width="3.2"/>
-    <!-- Head peeking above reactor barrel -->
-    <ellipse cx="0" cy="-26" rx="18" ry="15" fill="#7c5b48" stroke="${INK}" stroke-width="3.4"/>
-    <circle cx="-7" cy="-27" r="4.5" fill="#fef08a" stroke="${INK}" stroke-width="2"/>
-    <circle cx="7" cy="-27" r="4.5" fill="#fef08a" stroke="${INK}" stroke-width="2"/>
-    <!-- Huge Volatile Reactor Barrel strapped to body -->
-    <g transform="scale(${pulse})">
-      <rect x="-25" y="-14" width="50" height="42" rx="14" fill="url(#bmDrum)" stroke="${INK}" stroke-width="3.8"/>
-      <!-- Metal bands -->
-      <rect x="-26" y="-6" width="52" height="6" rx="2" fill="#3f3f46" stroke="${INK}" stroke-width="2.2"/>
-      <rect x="-26" y="16" width="52" height="6" rx="2" fill="#3f3f46" stroke="${INK}" stroke-width="2.2"/>
-      <!-- Glowing volatile core window -->
-      <circle cx="0" cy="8" r="11" fill="${coreColor}" stroke="${INK}" stroke-width="2.8"/>
-      <path d="M0,1 L6,12 L-6,12 Z" fill="${INK}"/>
-      <circle cx="0" cy="9" r="2.2" fill="#fef08a"/>
-    </g>
-    <!-- Clenched arms hugging barrel -->
-    <ellipse cx="-26" cy="4" rx="8" ry="13" fill="#6b4e3d" stroke="${INK}" stroke-width="3.2"/>
-    <ellipse cx="26" cy="4" rx="8" ry="13" fill="#6b4e3d" stroke="${INK}" stroke-width="3.2"/>
-  </g>`;
-  return { name: `bomber_${f}`, w: 104, h: 104, svg: svgWrap(104, 104, body, defs) };
-}
-
-function makeBatMutantFrame(f: number): SpriteSpec {
-  // Dramatic 4-frame wingbeat: upstroke -> level -> downstroke -> tuck
-  const wingAngles = [-34, -4, 34, 12][f]!;
-  const bodyY = [4, -1, -6, 1][f]!;
-
-  const defs = `
-    <linearGradient id="btWing" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#9333ea"/><stop offset="55%" stop-color="#581c87"/><stop offset="100%" stop-color="#2e1065"/>
-    </linearGradient>
-    <linearGradient id="btBody" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#4c1d95"/><stop offset="100%" stop-color="#1e1b4b"/>
-    </linearGradient>`;
-
-  const body = `
-  <g transform="translate(56, ${48 + bodyY})">
-    <!-- Left Wing -->
-    <g transform="translate(-10, -2) rotate(${wingAngles})">
-      <path d="M0,0 C-14,-20 -34,-20 -44,-4 C-36,4 -32,12 -24,10 C-18,16 -10,16 0,8 Z" fill="url(#btWing)" stroke="${INK}" stroke-width="3.2" stroke-linejoin="round"/>
-      <path d="M-2,0 L-38,-5 M-4,2 L-24,10 M-3,4 L-12,13" stroke="#d8b4fe" stroke-width="1.8" opacity="0.55"/>
-    </g>
-    <!-- Right Wing -->
-    <g transform="translate(10, -2) scale(-1, 1) rotate(${wingAngles})">
-      <path d="M0,0 C-14,-20 -34,-20 -44,-4 C-36,4 -32,12 -24,10 C-18,16 -10,16 0,8 Z" fill="url(#btWing)" stroke="${INK}" stroke-width="3.2" stroke-linejoin="round"/>
-      <path d="M-2,0 L-38,-5 M-4,2 L-24,10 M-3,4 L-12,13" stroke="#d8b4fe" stroke-width="1.8" opacity="0.55"/>
-    </g>
-    <!-- Body & Sonar Ears -->
-    <path d="M-15,-14 L-19,-32 L-5,-20 L5,-20 L19,-32 L15,-14 C20,4 13,20 0,22 C-13,20 -20,4 -15,-14 Z" fill="url(#btBody)" stroke="${INK}" stroke-width="3.4" stroke-linejoin="round"/>
-    <!-- Inner Pink-Violet Ears -->
-    <polygon points="-14,-18 -16,-27 -8,-20" fill="#ec4899"/>
-    <polygon points="14,-18 16,-27 8,-20" fill="#ec4899"/>
-    <!-- Glowing Crimson Sonar Eyes -->
-    <circle cx="-7" cy="-6" r="4.5" fill="#fb7185" stroke="${INK}" stroke-width="2"/>
-    <circle cx="7" cy="-6" r="4.5" fill="#fb7185" stroke="${INK}" stroke-width="2"/>
-    <circle cx="-7" cy="-6" r="1.6" fill="#fff"/>
-    <circle cx="7" cy="-6" r="1.6" fill="#fff"/>
-    <!-- Fangs -->
-    <polygon points="-5,4 -3,10 -1,4" fill="#f8fafc"/>
-    <polygon points="5,4 3,10 1,4" fill="#f8fafc"/>
-  </g>`;
-  return { name: `bat_mutant_${f}`, w: 112, h: 96, svg: svgWrap(112, 96, body, defs) };
-}
-
-function makeFrostBruteFrame(f: number): SpriteSpec {
-  const stomp = [0, -4, 1, -3][f]!;
-  const legL = [5, -4, -3, 4][f]!;
-  const legR = [-4, 5, 4, -3][f]!;
-  const glow = [0.75, 1.0, 0.88, 0.72][f]!;
-  const fistL = [-6, 6, 8, -4][f]!;
-  const fistR = [6, -6, -8, 4][f]!;
-
-  const defs = `
-    <linearGradient id="fbIce" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#e0f2fe"/><stop offset="40%" stop-color="#38bdf8"/><stop offset="100%" stop-color="#0369a1"/>
-    </linearGradient>
-    <linearGradient id="fbBody" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#334155"/><stop offset="100%" stop-color="#0f172a"/>
-    </linearGradient>`;
-
-  const body = `
-  <g transform="translate(64, ${66 + stomp})">
-    <!-- Glacial Legs -->
-    <rect x="-28" y="${26 + legL}" width="21" height="24" rx="7" fill="url(#fbBody)" stroke="${INK}" stroke-width="3.8"/>
-    <rect x="7" y="${26 + legR}" width="21" height="24" rx="7" fill="url(#fbBody)" stroke="${INK}" stroke-width="3.8"/>
-    <!-- Massive Arms -->
-    <g transform="translate(-40, ${4 + fistL})">
-      <rect x="-12" y="-12" width="24" height="36" rx="10" fill="url(#fbIce)" stroke="${INK}" stroke-width="3.8"/>
-      <polygon points="-14,-10 -20,-24 -2,-14" fill="#bae6fd" stroke="${INK}" stroke-width="2.8"/>
-    </g>
-    <g transform="translate(40, ${4 + fistR})">
-      <rect x="-12" y="-12" width="24" height="36" rx="10" fill="url(#fbIce)" stroke="${INK}" stroke-width="3.8"/>
-      <polygon points="14,-10 20,-24 2,-14" fill="#bae6fd" stroke="${INK}" stroke-width="2.8"/>
-    </g>
-    <!-- Armored Glacier Torso -->
-    <rect x="-34" y="-18" width="68" height="48" rx="16" fill="url(#fbBody)" stroke="${INK}" stroke-width="4"/>
-    <!-- Ice Shoulder Spikes -->
-    <polygon points="-32,-16 -46,-36 -16,-24" fill="url(#fbIce)" stroke="${INK}" stroke-width="3.2"/>
-    <polygon points="32,-16 46,-36 16,-24" fill="url(#fbIce)" stroke="${INK}" stroke-width="3.2"/>
-    <!-- Glowing Cryo Core -->
-    <polygon points="0,-6 14,8 0,22 -14,8" fill="#7dd3fc" stroke="${INK}" stroke-width="3" opacity="${glow}"/>
-    <polygon points="0,0 7,8 0,16 -7,8" fill="#ffffff"/>
-    <!-- Crowned Ice Head -->
-    <rect x="-22" y="-48" width="44" height="36" rx="14" fill="url(#fbIce)" stroke="${INK}" stroke-width="3.8"/>
-    <polygon points="-12,-48 -18,-60 -4,-50" fill="#e0f2fe" stroke="${INK}" stroke-width="2.6"/>
-    <polygon points="0,-49 0,-63 8,-50" fill="#bae6fd" stroke="${INK}" stroke-width="2.6"/>
-    <polygon points="12,-48 18,-60 4,-50" fill="#e0f2fe" stroke="${INK}" stroke-width="2.6"/>
-    <!-- Glowing Visor -->
-    <rect x="-15" y="-34" width="30" height="10" rx="4" fill="#082f49" stroke="${INK}" stroke-width="2.2"/>
-    <rect x="-11" y="-31" width="9" height="4.5" rx="2" fill="#38bdf8"/>
-    <rect x="2" y="-31" width="9" height="4.5" rx="2" fill="#38bdf8"/>
-  </g>`;
-  return { name: `frost_brute_${f}`, w: 128, h: 128, svg: svgWrap(128, 128, body, defs) };
-}
-
-function makePyroHulkFrame(f: number): SpriteSpec {
-  const stomp = [0, -4, 1, -3][f]!;
-  const legL = [5, -4, -3, 4][f]!;
-  const legR = [-4, 5, 4, -3][f]!;
-  const lavaBright = ['#fb923c', '#fef08a', '#f97316', '#fde047'][f]!;
-  const smokeY = [-4, -10, -16, -8][f]!;
-
-  const defs = `
-    <linearGradient id="phObs" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#44403c"/><stop offset="100%" stop-color="#1c1917"/>
-    </linearGradient>
-    <radialGradient id="phCore" cx="50%" cy="50%" r="50%">
-      <stop offset="0%" stop-color="#ffffff"/><stop offset="45%" stop-color="${lavaBright}"/><stop offset="100%" stop-color="#dc2626"/>
-    </radialGradient>`;
-
-  const body = `
-  <g transform="translate(64, ${66 + stomp})">
-    <!-- Chimney Exhausts + Ember Puffs -->
-    <rect x="-34" y="-44" width="12" height="22" rx="3" fill="#292524" stroke="${INK}" stroke-width="3"/>
-    <rect x="22" y="-44" width="12" height="22" rx="3" fill="#292524" stroke="${INK}" stroke-width="3"/>
-    <circle cx="-28" cy="${-48 + smokeY * 0.4}" r="7" fill="${lavaBright}" opacity="0.75"/>
-    <circle cx="28" cy="${-48 + smokeY * 0.5}" r="7" fill="#fb923c" opacity="0.75"/>
-    <!-- Legs -->
-    <rect x="-28" y="${26 + legL}" width="21" height="24" rx="7" fill="url(#phObs)" stroke="${INK}" stroke-width="3.8"/>
-    <rect x="7" y="${26 + legR}" width="21" height="24" rx="7" fill="url(#phObs)" stroke="${INK}" stroke-width="3.8"/>
-    <!-- Magma Fists -->
-    <rect x="-50" y="-4" width="22" height="36" rx="10" fill="url(#phObs)" stroke="${INK}" stroke-width="3.8"/>
-    <path d="M-45,14 L-34,20 L-42,27" fill="none" stroke="${lavaBright}" stroke-width="3.5" stroke-linecap="round"/>
-    <rect x="28" y="-4" width="22" height="36" rx="10" fill="url(#phObs)" stroke="${INK}" stroke-width="3.8"/>
-    <path d="M45,14 L34,20 L42,27" fill="none" stroke="${lavaBright}" stroke-width="3.5" stroke-linecap="round"/>
-    <!-- Charred Furnace Torso -->
-    <rect x="-34" y="-18" width="68" height="48" rx="16" fill="url(#phObs)" stroke="${INK}" stroke-width="4"/>
-    <!-- Glowing Furnace Grille -->
-    <rect x="-20" y="-4" width="40" height="26" rx="8" fill="url(#phCore)" stroke="${INK}" stroke-width="3"/>
-    <line x1="-10" y1="-4" x2="-10" y2="22" stroke="${INK}" stroke-width="3.5"/>
-    <line x1="0" y1="-4" x2="0" y2="22" stroke="${INK}" stroke-width="3.5"/>
-    <line x1="10" y1="-4" x2="10" y2="22" stroke="${INK}" stroke-width="3.5"/>
-    <!-- Horned Furnace Helm -->
-    <rect x="-22" y="-46" width="44" height="34" rx="13" fill="url(#phObs)" stroke="${INK}" stroke-width="3.8"/>
-    <path d="M-20,-34 L-33,-44 L-16,-44 Z" fill="#f97316" stroke="${INK}" stroke-width="2.6"/>
-    <path d="M20,-34 L33,-44 L16,-44 Z" fill="#f97316" stroke="${INK}" stroke-width="2.6"/>
-    <polygon points="-14,-31 -4,-28 -12,-24" fill="#fef08a"/>
-    <polygon points="14,-31 4,-28 12,-24" fill="#fef08a"/>
-  </g>`;
-  return { name: `pyro_hulk_${f}`, w: 128, h: 128, svg: svgWrap(128, 128, body, defs) };
-}
-
-function makeVoltStalkerFrame(f: number): SpriteSpec {
-  const dashY = [0, -5, 2, -4][f]!;
-  const lean = [-7, 5, -5, 7][f]!;
-  const arcPaths = [
-    'M-30,-22 L-16,-34 L0,-24 L16,-36 L30,-22',
-    'M-32,-20 L-12,-40 L4,-22 L18,-38 L32,-18',
-    'M-28,-24 L-18,-30 L-2,-42 L14,-28 L30,-24',
-    'M-30,-18 L-10,-36 L6,-30 L20,-42 L30,-20',
-  ][f]!;
-
-  const defs = `
-    <linearGradient id="vsSuit" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#4c1d95"/><stop offset="100%" stop-color="#1e1b4b"/>
-    </linearGradient>`;
-
-  const body = `
-  <g transform="translate(56, ${58 + dashY}) rotate(${lean})">
-    <!-- Crackling Tesla Arc Between Shoulder Coils -->
-    <path d="${arcPaths}" fill="none" stroke="#c084fc" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" opacity="0.55"/>
-    <path d="${arcPaths}" fill="none" stroke="#e0f2fe" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
-    <!-- Twin Shoulder Tesla Coils -->
-    <rect x="-35" y="-22" width="12" height="22" rx="4" fill="#6d28d9" stroke="${INK}" stroke-width="3"/>
-    <circle cx="-29" cy="-24" r="6" fill="#38bdf8" stroke="${INK}" stroke-width="2.4"/>
-    <rect x="23" y="-22" width="12" height="22" rx="4" fill="#6d28d9" stroke="${INK}" stroke-width="3"/>
-    <circle cx="29" cy="-24" r="6" fill="#38bdf8" stroke="${INK}" stroke-width="2.4"/>
-    <!-- Nimble Legs -->
-    <rect x="-18" y="${18 + (f % 2 === 0 ? 5 : -5)}" width="13" height="22" rx="6" fill="#1e1b4b" stroke="${INK}" stroke-width="3.2"/>
-    <rect x="5" y="${18 + (f % 2 === 0 ? -5 : 5)}" width="13" height="22" rx="6" fill="#1e1b4b" stroke="${INK}" stroke-width="3.2"/>
-    <!-- Sleek Cyber Assassin Torso -->
-    <path d="M-24,-10 L24,-10 L18,22 L-18,22 Z" fill="url(#vsSuit)" stroke="${INK}" stroke-width="3.6" stroke-linejoin="round"/>
-    <path d="M-4,-6 L4,2 L-2,2 L5,16 L-5,6 L1,6 Z" fill="#38bdf8"/>
-    <!-- Sharp Visor Helmet -->
-    <path d="M-21,-14 C-22,-42 22,-42 21,-14 L15,-4 L-15,-4 Z" fill="url(#vsSuit)" stroke="${INK}" stroke-width="3.6"/>
-    <polygon points="-16,-18 16,-18 12,-10 -12,-10" fill="#06b6d4" stroke="${INK}" stroke-width="2.2"/>
-    <line x1="-10" y1="-14" x2="10" y2="-14" stroke="#ffffff" stroke-width="2.5" stroke-linecap="round"/>
-  </g>`;
-  return { name: `volt_stalker_${f}`, w: 112, h: 112, svg: svgWrap(112, 112, body, defs) };
-}
-
-function makeNecroSummonerFrame(f: number): SpriteSpec {
-  const hoverY = [0, -4, -6, -2][f]!;
-  const ringR = [12, 19, 26, 32][f]!;
-  const ringAlpha = [0.95, 0.72, 0.45, 0.2][f]!;
-  const haloRot = [-8, 0, 8, 0][f]!;
-
-  const defs = `
-    <linearGradient id="nsRobe" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#115e59"/><stop offset="100%" stop-color="#042f2e"/>
-    </linearGradient>`;
-
-  const body = `
-  <g transform="translate(56, ${58 + hoverY})">
-    <!-- Cracked Radar Halo behind head -->
-    <g transform="translate(0, -24) rotate(${haloRot})">
-      <circle cx="0" cy="0" r="26" fill="none" stroke="#14b8a6" stroke-width="4" stroke-dasharray="18 7" opacity="0.8"/>
-      <circle cx="0" cy="0" r="20" fill="none" stroke="#5eead4" stroke-width="2" opacity="0.5"/>
-    </g>
-    <!-- Hovering Cyber Cloak -->
-    <path d="M-22,-8 L22,-8 L30,36 L14,28 L0,38 L-14,28 L-30,36 Z" fill="url(#nsRobe)" stroke="${INK}" stroke-width="3.6" stroke-linejoin="round"/>
-    <!-- Glowing Rune Sash -->
-    <rect x="-7" y="-2" width="14" height="32" rx="4" fill="#0f766e" stroke="${INK}" stroke-width="2.4"/>
-    <circle cx="0" cy="8" r="4" fill="#2dd4bf"/>
-    <circle cx="0" cy="20" r="3" fill="#2dd4bf"/>
-    <!-- Hooded Skull/Sensor Head -->
-    <path d="M-22,-10 C-22,-40 0,-46 0,-46 C0,-46 22,-40 22,-10 L16,0 L-16,0 Z" fill="url(#nsRobe)" stroke="${INK}" stroke-width="3.6"/>
-    <ellipse cx="0" cy="-16" rx="14" ry="12" fill="#021917" stroke="${INK}" stroke-width="2.4"/>
-    <!-- Triple Sensor Eyes -->
-    <circle cx="-6" cy="-16" r="3.2" fill="#5eead4"/>
-    <circle cx="6" cy="-16" r="3.2" fill="#5eead4"/>
-    <circle cx="0" cy="-22" r="2.6" fill="#a7f3d0"/>
-    <!-- Signal Staff + Expanding Broadcast Wave -->
-    <g transform="translate(30, 0)">
-      <rect x="-3" y="-26" width="6" height="58" rx="3" fill="#475569" stroke="${INK}" stroke-width="2.6"/>
-      <circle cx="0" cy="-30" r="8" fill="#2dd4bf" stroke="${INK}" stroke-width="2.6"/>
-      <circle cx="0" cy="-30" r="${ringR * 0.65}" fill="none" stroke="#5eead4" stroke-width="2.8" opacity="${ringAlpha}"/>
-    </g>
-  </g>`;
-  return { name: `necro_summoner_${f}`, w: 112, h: 112, svg: svgWrap(112, 112, body, defs) };
-}
-
-// ============================================================================
-// 2. 4 Chapter Bosses × 4 Frames + Lava Orb × 2 Frames (Inside L1 Single Atlas!)
-// ============================================================================
-
-function makeBossBulldozerFrame(f: number): SpriteSpec {
-  const rumbleY = [0, -4, 2, -2][f]!;
-  const bladeY = [0, 3, -3, 1][f]!;
-  const treadShift = (f * 6) % 12;
-  const exhaustGlow = [0.65, 1.0, 0.85, 0.55][f]!;
-
-  const defs = `
-    <linearGradient id="bdYellow" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#facc15"/><stop offset="55%" stop-color="#d97706"/><stop offset="100%" stop-color="#92400e"/>
-    </linearGradient>
-    <linearGradient id="bdSteel" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#94a3b8"/><stop offset="50%" stop-color="#475569"/><stop offset="100%" stop-color="#1e293b"/>
-    </linearGradient>`;
-
-  const body = `
-  <g transform="translate(104, ${114 + rumbleY}) scale(0.92)">
-    <!-- Twin Exhaust Smokestacks + Fire Bursts -->
-    <rect x="-66" y="-86" width="18" height="44" rx="5" fill="#334155" stroke="${INK}" stroke-width="4.5"/>
-    <rect x="48" y="-86" width="18" height="44" rx="5" fill="#334155" stroke="${INK}" stroke-width="4.5"/>
-    <ellipse cx="-57" cy="${-92 - f * 2}" rx="12" ry="9" fill="#fb923c" opacity="${exhaustGlow}"/>
-    <ellipse cx="57" cy="${-92 - ((f + 2) % 4) * 2}" rx="12" ry="9" fill="#f97316" opacity="${exhaustGlow}"/>
-    <!-- Heavy Armored Treads -->
-    <rect x="-86" y="-26" width="32" height="92" rx="10" fill="#1e293b" stroke="${INK}" stroke-width="5"/>
-    <rect x="54" y="-26" width="32" height="92" rx="10" fill="#1e293b" stroke="${INK}" stroke-width="5"/>
-    ${Array.from({ length: 6 }, (_, i) => {
-      const ty = -18 + i * 14 + (treadShift % 14) - 4;
-      return `<rect x="-83" y="${ty}" width="26" height="5" rx="2" fill="#475569"/><rect x="57" y="${ty}" width="26" height="5" rx="2" fill="#475569"/>`;
-    }).join('')}
-    <!-- Main Armored Chassis -->
-    <rect x="-62" y="-58" width="124" height="104" rx="22" fill="url(#bdYellow)" stroke="${INK}" stroke-width="5"/>
-    <path d="M-54,-48 Q0,-56 54,-48" fill="none" stroke="#fef08a" stroke-width="4" stroke-linecap="round" opacity="0.65"/>
-    <!-- Central Armored Cab / Skull Visor -->
-    <rect x="-40" y="-44" width="80" height="54" rx="14" fill="url(#bdSteel)" stroke="${INK}" stroke-width="4.5"/>
-    <!-- Furnace Slit Eyes -->
-    <rect x="-30" y="-26" width="60" height="18" rx="6" fill="#090d16" stroke="${INK}" stroke-width="3"/>
-    <polygon points="-24,-22 -4,-17 -22,-12" fill="#ef4444"/>
-    <polygon points="24,-22 4,-17 22,-12" fill="#ef4444"/>
-    <circle cx="-14" cy="-17" r="3" fill="#fef08a"/>
-    <circle cx="14" cy="-17" r="3" fill="#fef08a"/>
-    <!-- Massive Spiked Bulldozer Plow Blade -->
-    <g transform="translate(0, ${38 + bladeY})">
-      <path d="M-92,-12 L92,-12 L84,34 L-84,34 Z" fill="url(#bdSteel)" stroke="${INK}" stroke-width="5" stroke-linejoin="round"/>
-      <!-- Hazard Stripes on Blade -->
-      <clipPath id="bdHz${f}"><path d="M-84,-6 L84,-6 L79,14 L-79,14 Z"/></clipPath>
-      <g clip-path="url(#bdHz${f})">
-        <rect x="-90" y="-8" width="180" height="24" fill="#eab308"/>
-        <path d="M-86,16 L-62,-8 L-44,-8 L-68,16 Z M-46,16 L-22,-8 L-4,-8 L-28,16 Z M-6,16 L18,-8 L36,-8 L12,16 Z M34,16 L58,-8 L76,-8 L52,16 Z" fill="#18181b"/>
-      </g>
-      <!-- Ramming Teeth -->
-      <polygon points="-76,34 -64,52 -52,34" fill="#cbd5e1" stroke="${INK}" stroke-width="3.5"/>
-      <polygon points="-36,34 -24,54 -12,34" fill="#cbd5e1" stroke="${INK}" stroke-width="3.5"/>
-      <polygon points="12,34 24,54 36,34" fill="#cbd5e1" stroke="${INK}" stroke-width="3.5"/>
-      <polygon points="52,34 64,52 76,34" fill="#cbd5e1" stroke="${INK}" stroke-width="3.5"/>
-    </g>
-  </g>`;
-  return { name: `boss_bulldozer_${f}`, w: 208, h: 208, svg: svgWrap(208, 208, body, defs) };
-}
-
-function makeBossVoltQueenFrame(f: number): SpriteSpec {
-  const hover = [0, -5, -2, 4][f]!;
-  const wingSpread = [1.0, 1.08, 0.96, 1.04][f]!;
-  const corePulse = [1.0, 1.15, 0.95, 1.1][f]!;
-  const boltShift = [0, 8, -8, 5][f]!;
-
-  const defs = `
-    <radialGradient id="vqCore" cx="50%" cy="50%" r="50%">
-      <stop offset="0%" stop-color="#ffffff"/><stop offset="40%" stop-color="#38bdf8"/><stop offset="80%" stop-color="#9333ea"/><stop offset="100%" stop-color="#581c87" stop-opacity="0"/>
-    </radialGradient>
-    <linearGradient id="vqCarapace" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#6d28d9"/><stop offset="60%" stop-color="#3b0764"/><stop offset="100%" stop-color="#1e1b4b"/>
-    </linearGradient>`;
-
-  const body = `
-  <g transform="translate(104, ${104 + hover})">
-    <!-- Crackling Energy Wings -->
-    <g transform="scale(${wingSpread}, 1)">
-      <path d="M-24,-10 C-64,-58 -94,-30 -88,8 C-76,22 -52,20 -26,12 Z" fill="#a855f7" fill-opacity="0.45" stroke="#c084fc" stroke-width="3.5"/>
-      <path d="M24,-10 C64,-58 94,-30 88,8 C76,22 52,20 26,12 Z" fill="#a855f7" fill-opacity="0.45" stroke="#c084fc" stroke-width="3.5"/>
-      <path d="M-26,6 C-62,24 -78,52 -58,64 C-42,58 -30,42 -20,24 Z" fill="#38bdf8" fill-opacity="0.4" stroke="#7dd3fc" stroke-width="3"/>
-      <path d="M26,6 C62,24 78,52 58,64 C42,58 30,42 20,24 Z" fill="#38bdf8" fill-opacity="0.4" stroke="#7dd3fc" stroke-width="3"/>
-    </g>
-    <!-- 4 Tesla Spire Pylons -->
-    <g stroke="${INK}" stroke-width="4">
-      <rect x="-70" y="-66" width="16" height="44" rx="5" fill="#4c1d95" transform="rotate(-18 -62 -44)"/>
-      <circle cx="-68" cy="-68" r="10" fill="#38bdf8"/>
-      <rect x="54" y="-66" width="16" height="44" rx="5" fill="#4c1d95" transform="rotate(18 62 -44)"/>
-      <circle cx="68" cy="-68" r="10" fill="#38bdf8"/>
-    </g>
-    <!-- Arc Crown between spires -->
-    <path d="M-64,-68 L${-28 + boltShift},-82 L${boltShift * -0.5},-66 L${28 - boltShift},-84 L64,-68" fill="none" stroke="#c084fc" stroke-width="7" stroke-linecap="round" opacity="0.65"/>
-    <path d="M-64,-68 L${-28 + boltShift},-82 L${boltShift * -0.5},-66 L${28 - boltShift},-84 L64,-68" fill="none" stroke="#ffffff" stroke-width="3" stroke-linecap="round"/>
-    <!-- Hive Abdomen + Storm Core -->
-    <ellipse cx="0" cy="24" rx="44" ry="50" fill="url(#vqCarapace)" stroke="${INK}" stroke-width="5"/>
-    <circle cx="0" cy="28" r="${30 * corePulse}" fill="url(#vqCore)"/>
-    <circle cx="0" cy="28" r="14" fill="#e0f2fe" stroke="${INK}" stroke-width="3"/>
-    <!-- Regal Insectoid Head -->
-    <path d="M-38,-22 C-40,-66 40,-66 38,-22 L24,6 L-24,6 Z" fill="url(#vqCarapace)" stroke="${INK}" stroke-width="5"/>
-    <!-- Crown Crest -->
-    <polygon points="0,-78 -14,-50 14,-50" fill="#38bdf8" stroke="${INK}" stroke-width="3.5"/>
-    <!-- Compound Glowing Eyes (4 eyes) -->
-    <ellipse cx="-16" cy="-24" rx="8" ry="11" fill="#38bdf8" stroke="${INK}" stroke-width="2.8"/>
-    <ellipse cx="16" cy="-24" rx="8" ry="11" fill="#38bdf8" stroke="${INK}" stroke-width="2.8"/>
-    <circle cx="-16" cy="-26" r="3" fill="#ffffff"/>
-    <circle cx="16" cy="-26" r="3" fill="#ffffff"/>
-    <circle cx="-8" cy="-10" r="3.5" fill="#e879f9"/>
-    <circle cx="8" cy="-10" r="3.5" fill="#e879f9"/>
-  </g>`;
-  return { name: `boss_volt_queen_${f}`, w: 208, h: 208, svg: svgWrap(208, 208, body, defs) };
-}
-
-function makeBossCryoTitanFrame(f: number): SpriteSpec {
-  const stomp = [0, -5, 2, -3][f]!;
-  const hammerL = [-8, 10, 6, -6][f]!;
-  const hammerR = [8, -10, -6, 6][f]!;
-  const coreAlpha = [0.85, 1.0, 0.9, 0.78][f]!;
-
-  const defs = `
-    <linearGradient id="ctGlacier" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#f0f9ff"/><stop offset="40%" stop-color="#38bdf8"/><stop offset="100%" stop-color="#0369a1"/>
-    </linearGradient>
-    <linearGradient id="ctSteel" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#475569"/><stop offset="100%" stop-color="#0f172a"/>
-    </linearGradient>`;
-
-  const body = `
-  <g transform="translate(104, ${114 + stomp}) scale(0.93)">
-    <!-- Liquid Nitrogen Shoulder Tanks -->
-    <rect x="-78" y="-74" width="26" height="58" rx="12" fill="url(#ctGlacier)" stroke="${INK}" stroke-width="4.5"/>
-    <rect x="52" y="-74" width="26" height="58" rx="12" fill="url(#ctGlacier)" stroke="${INK}" stroke-width="4.5"/>
-    <rect x="-72" y="-56" width="14" height="30" rx="5" fill="#e0f2fe" opacity="0.7"/>
-    <rect x="58" y="-56" width="14" height="30" rx="5" fill="#e0f2fe" opacity="0.7"/>
-    <!-- Pillar Legs -->
-    <rect x="-46" y="${42 + (f % 2 === 0 ? 4 : -4)}" width="34" height="38" rx="10" fill="url(#ctSteel)" stroke="${INK}" stroke-width="5"/>
-    <rect x="12" y="${42 + (f % 2 === 0 ? -4 : 4)}" width="34" height="38" rx="10" fill="url(#ctSteel)" stroke="${INK}" stroke-width="5"/>
-    <!-- Gigantic Frost-Hammer Gauntlets -->
-    <g transform="translate(-74, ${10 + hammerL})">
-      <rect x="-22" y="-22" width="44" height="58" rx="14" fill="url(#ctGlacier)" stroke="${INK}" stroke-width="4.8"/>
-      <polygon points="-22,30 -10,50 0,34 12,50 22,30" fill="#e0f2fe" stroke="${INK}" stroke-width="3.2"/>
-    </g>
-    <g transform="translate(74, ${10 + hammerR})">
-      <rect x="-22" y="-22" width="44" height="58" rx="14" fill="url(#ctGlacier)" stroke="${INK}" stroke-width="4.8"/>
-      <polygon points="-22,30 -10,50 0,34 12,50 22,30" fill="#e0f2fe" stroke="${INK}" stroke-width="3.2"/>
-    </g>
-    <!-- Colossus Torso -->
-    <rect x="-56" y="-34" width="112" height="84" rx="22" fill="url(#ctSteel)" stroke="${INK}" stroke-width="5"/>
-    <!-- Glacial Chest Plate -->
-    <polygon points="0,-24 40,6 26,40 -26,40 -40,6" fill="url(#ctGlacier)" stroke="${INK}" stroke-width="4"/>
-    <polygon points="0,-10 18,10 0,30 -18,10" fill="#ffffff" opacity="${coreAlpha}"/>
-    <!-- Crowned Ice Titan Head -->
-    <rect x="-32" y="-76" width="64" height="48" rx="16" fill="url(#ctSteel)" stroke="${INK}" stroke-width="4.8"/>
-    <polygon points="-26,-74 -36,-96 -10,-78" fill="#bae6fd" stroke="${INK}" stroke-width="3.5"/>
-    <polygon points="0,-78 -10,-100 10,-100" fill="#f0f9ff" stroke="${INK}" stroke-width="3.5"/>
-    <polygon points="26,-74 36,-96 10,-78" fill="#bae6fd" stroke="${INK}" stroke-width="3.5"/>
-    <!-- Glowing Visor -->
-    <rect x="-22" y="-56" width="44" height="14" rx="5" fill="#082f49" stroke="${INK}" stroke-width="2.8"/>
-    <rect x="-17" y="-52" width="34" height="6" rx="3" fill="#7dd3fc"/>
-  </g>`;
-  return { name: `boss_cryo_titan_${f}`, w: 208, h: 208, svg: svgWrap(208, 208, body, defs) };
-}
-
-function makeBossMeltdownFrame(f: number): SpriteSpec {
-  const stomp = [0, -5, 2, -4][f]!;
-  const coreScale = [0.96, 1.12, 1.04, 0.92][f]!;
-  const cannonRecoilL = [0, -6, 0, 2][f]!;
-  const cannonRecoilR = [2, 0, -6, 0][f]!;
-  const glowColor = ['#f97316', '#fef08a', '#ef4444', '#fb923c'][f]!;
-
-  const defs = `
-    <linearGradient id="mdArmor" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#3f3f46"/><stop offset="55%" stop-color="#18181b"/><stop offset="100%" stop-color="#09090b"/>
-    </linearGradient>
-    <radialGradient id="mdCore" cx="50%" cy="50%" r="50%">
-      <stop offset="0%" stop-color="#ffffff"/><stop offset="35%" stop-color="#fef08a"/><stop offset="70%" stop-color="${glowColor}"/><stop offset="100%" stop-color="#b91c1c"/>
-    </radialGradient>`;
-
-  const body = `
-  <g transform="translate(112, ${114 + stomp})">
-    <!-- Radiant Meltdown Halo -->
-    <circle cx="0" cy="4" r="${82 * coreScale}" fill="url(#mdCore)" opacity="0.28"/>
-    <!-- Twin Shoulder Lava Cannons -->
-    <g transform="translate(-76, ${-46 + cannonRecoilL})">
-      <rect x="-18" y="-34" width="36" height="68" rx="10" fill="url(#mdArmor)" stroke="${INK}" stroke-width="5"/>
-      <ellipse cx="0" cy="34" rx="14" ry="8" fill="#fef08a" stroke="${INK}" stroke-width="3.5"/>
-      <rect x="-10" y="-20" width="20" height="8" rx="2" fill="#f97316"/>
-    </g>
-    <g transform="translate(76, ${-46 + cannonRecoilR})">
-      <rect x="-18" y="-34" width="36" height="68" rx="10" fill="url(#mdArmor)" stroke="${INK}" stroke-width="5"/>
-      <ellipse cx="0" cy="34" rx="14" ry="8" fill="#fef08a" stroke="${INK}" stroke-width="3.5"/>
-      <rect x="-10" y="-20" width="20" height="8" rx="2" fill="#f97316"/>
-    </g>
-    <!-- Heavy War Legs -->
-    <rect x="-52" y="${46 + (f % 2 === 0 ? 5 : -5)}" width="36" height="44" rx="12" fill="url(#mdArmor)" stroke="${INK}" stroke-width="5"/>
-    <rect x="16" y="${46 + (f % 2 === 0 ? -5 : 5)}" width="36" height="44" rx="12" fill="url(#mdArmor)" stroke="${INK}" stroke-width="5"/>
-    <!-- Massive Obsidian Reactor Chassis -->
-    <rect x="-64" y="-36" width="128" height="92" rx="26" fill="url(#mdArmor)" stroke="${INK}" stroke-width="5.5"/>
-    <!-- Glowing Magma Cracks -->
-    <path d="M-56,-14 L-36,4 L-50,24 M56,-14 L36,4 L50,24" fill="none" stroke="#f97316" stroke-width="4" stroke-linecap="round"/>
-    <!-- Exposed Meltdown Reactor Core Cage -->
-    <g transform="scale(${coreScale})">
-      <circle cx="0" cy="12" r="34" fill="url(#mdCore)" stroke="${INK}" stroke-width="4.5"/>
-      <path d="M-32,2 L32,2 M-32,22 L32,22 M-12,-20 L-12,44 M12,-20 L12,44" stroke="${INK}" stroke-width="4.5"/>
-      <circle cx="0" cy="12" r="12" fill="#ffffff" opacity="0.9"/>
-    </g>
-    <!-- Horned Demon-Mech Head -->
-    <rect x="-34" y="-82" width="68" height="52" rx="18" fill="url(#mdArmor)" stroke="${INK}" stroke-width="5"/>
-    <path d="M-30,-66 L-64,-96 L-22,-84 Z" fill="#ef4444" stroke="${INK}" stroke-width="4" stroke-linejoin="round"/>
-    <path d="M30,-66 L64,-96 L22,-84 Z" fill="#ef4444" stroke="${INK}" stroke-width="4" stroke-linejoin="round"/>
-    <!-- Blazing Triple-Slit Eyes -->
-    <polygon points="-24,-60 -4,-52 -22,-46" fill="#fef08a"/>
-    <polygon points="24,-60 4,-52 22,-46" fill="#fef08a"/>
-    <polygon points="0,-72 -6,-58 6,-58" fill="#fb923c"/>
-  </g>`;
-  return { name: `boss_meltdown_${f}`, w: 224, h: 224, svg: svgWrap(224, 224, body, defs) };
-}
-
-function makeLavaOrbFrame(f: number): SpriteSpec {
-  const rot = f * 35;
-  const defs = `
-    <radialGradient id="loCore" cx="45%" cy="45%" r="55%">
-      <stop offset="0%" stop-color="#ffffff"/><stop offset="40%" stop-color="#fef08a"/><stop offset="72%" stop-color="#f97316"/><stop offset="100%" stop-color="#dc2626" stop-opacity="0"/>
-    </radialGradient>`;
-  const body = `
-  <g transform="translate(40, 40) rotate(${rot})">
-    <circle cx="0" cy="0" r="36" fill="url(#loCore)"/>
-    <path d="M-24,-10 L-14,-24 L6,-26 L24,-14 L26,8 L12,24 L-12,24 L-26,10 Z" fill="#451a03" stroke="${INK}" stroke-width="3.5" stroke-linejoin="round"/>
-    <path d="M-16,-14 L0,-4 L16,-12 M-18,8 L0,-4 L14,14 M0,-4 L-2,18" fill="none" stroke="#fef08a" stroke-width="4" stroke-linecap="round"/>
-    <circle cx="0" cy="-2" r="7" fill="#ffffff"/>
-  </g>`;
-  return { name: `lava_orb_${f}`, w: 80, h: 80, svg: svgWrap(80, 80, body, defs) };
-}
-
-// ============================================================================
-// 3. Pioneer Turret Base, 4 Gun Skins & Muzzle Flashes (pointing UP -Y)
-// ============================================================================
-
-function makeTurretBase(): SpriteSpec {
-  const defs = `
-    <linearGradient id="tbMetal" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#64748b"/><stop offset="50%" stop-color="#334155"/><stop offset="100%" stop-color="#0f172a"/>
-    </linearGradient>`;
-  const body = `
-  <g transform="translate(72, 72)">
-    <!-- Outer Armored Octagon Pedestal -->
-    <polygon points="-44,-54 44,-54 62,-26 62,26 44,54 -44,54 -62,26 -62,-26" fill="url(#tbMetal)" stroke="${INK}" stroke-width="4.5" stroke-linejoin="round"/>
-    <!-- Caution Ring -->
-    <circle cx="0" cy="0" r="46" fill="#1e293b" stroke="#f59e0b" stroke-width="5" stroke-dasharray="14 8"/>
-    <circle cx="0" cy="0" r="36" fill="#334155" stroke="${INK}" stroke-width="4"/>
-    <!-- Rivets -->
-    <circle cx="-46" cy="-34" r="4" fill="#94a3b8" stroke="${INK}" stroke-width="2"/>
-    <circle cx="46" cy="-34" r="4" fill="#94a3b8" stroke="${INK}" stroke-width="2"/>
-    <circle cx="-46" cy="34" r="4" fill="#94a3b8" stroke="${INK}" stroke-width="2"/>
-    <circle cx="46" cy="34" r="4" fill="#94a3b8" stroke="${INK}" stroke-width="2"/>
-    <!-- Central Turret Mount Ring -->
-    <circle cx="0" cy="0" r="22" fill="#0f172a" stroke="#38bdf8" stroke-width="3"/>
-    <circle cx="0" cy="0" r="10" fill="#38bdf8" opacity="0.6"/>
-  </g>`;
-  return { name: 'turret_base', w: 144, h: 144, svg: svgWrap(144, 144, body, defs) };
-}
-
-function makeGunSkin(
-  skin: 'standard_rifle' | 'twin_gatling' | 'pulse_carbine' | 'frostfire_twin',
-): SpriteSpec {
-  // All gun barrels are centered horizontally and point UP (-Y), pivot around (w/2, h*0.64)
-  if (skin === 'standard_rifle') {
-    const defs = `
-      <linearGradient id="gStd" x1="0" y1="0" x2="1" y2="0">
-        <stop offset="0%" stop-color="#475569"/><stop offset="50%" stop-color="#94a3b8"/><stop offset="100%" stop-color="#334155"/>
-      </linearGradient>`;
-    const body = `
-    <g transform="translate(56, 92)">
-      <!-- Operator Shoulders & Helmet -->
-      <rect x="-32" y="-8" width="64" height="36" rx="14" fill="#334155" stroke="${INK}" stroke-width="4"/>
-      <circle cx="0" cy="14" r="22" fill="#475569" stroke="${INK}" stroke-width="4"/>
-      <path d="M-15,6 Q0,-2 15,6 L13,16 Q0,20 -13,16 Z" fill="#38bdf8" stroke="${INK}" stroke-width="2.6"/>
-      <!-- Assault Rifle Barrel -->
-      <rect x="-12" y="-76" width="24" height="68" rx="6" fill="url(#gStd)" stroke="${INK}" stroke-width="4"/>
-      <rect x="-7" y="-86" width="14" height="16" rx="3" fill="#1e293b" stroke="${INK}" stroke-width="3.2"/>
-      <!-- Tactical Rail & Amber Optic -->
-      <rect x="-6" y="-56" width="12" height="30" rx="3" fill="#1e293b"/>
-      <circle cx="0" cy="-42" r="4.5" fill="#f59e0b"/>
-      <rect x="-16" y="-26" width="32" height="22" rx="6" fill="#64748b" stroke="${INK}" stroke-width="3.6"/>
-    </g>`;
-    return {
-      name: `gun_${skin}`,
-      w: 112,
-      h: 144,
-      svg: svgWrap(112, 144, body, defs),
-      anchor: { x: 0.5, y: 0.64 },
-    };
+function makeWallDamageOverlaySvg(state: 'damaged' | 'critical'): string {
+  if (state === 'damaged') {
+    return svgWrap(
+      540,
+      118,
+      `<!-- Soft-feathered scorch craters, cracked armor seams & amber fence sparks -->
+       <ellipse cx="116" cy="64" rx="44" ry="24" fill="url(#wdSc)"/>
+       <ellipse cx="382" cy="70" rx="38" ry="20" fill="url(#wdSc)"/>
+       <ellipse cx="256" cy="54" rx="28" ry="16" fill="url(#wdSc)" opacity="0.7"/>
+       <path d="M98,42 L114,62 L106,82 L126,98 M114,62 L134,58" fill="none" stroke="#090b10" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/>
+       <path d="M368,48 L384,70 L374,94 M384,70 L404,76" fill="none" stroke="#090b10" stroke-width="3.4" stroke-linecap="round"/>
+       <path d="M248,38 L260,56 L252,74" fill="none" stroke="#090b10" stroke-width="2.8" stroke-linecap="round"/>
+       <!-- Hot sparks & amber warning tint on fence nodes -->
+       <path d="M114,62 L128,48 M116,66 L132,74 M384,68 L398,54" stroke="#fb923c" stroke-width="2.2" stroke-linecap="round" opacity="0.9"/>
+       <circle cx="116" cy="62" r="7" fill="url(#wdSp)"/>
+       <circle cx="384" cy="70" r="6" fill="url(#wdSp)"/>
+       <rect x="0" y="34" width="540" height="20" fill="#f59e0b" opacity="0.14"/>`,
+      `<radialGradient id="wdSc" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="#05070c" stop-opacity="0.72"/><stop offset="55%" stop-color="#090b10" stop-opacity="0.4"/><stop offset="100%" stop-color="#090b10" stop-opacity="0"/></radialGradient>
+       <radialGradient id="wdSp" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="#fef08a"/><stop offset="50%" stop-color="#fb923c" stop-opacity="0.8"/><stop offset="100%" stop-color="#f97316" stop-opacity="0"/></radialGradient>`,
+    );
   }
-
-  if (skin === 'twin_gatling') {
-    const defs = `
-      <linearGradient id="gGold" x1="0" y1="0" x2="1" y2="0">
-        <stop offset="0%" stop-color="#b45309"/><stop offset="50%" stop-color="#fde047"/><stop offset="100%" stop-color="#92400e"/>
-      </linearGradient>`;
-    const body = `
-    <g transform="translate(64, 92)">
-      <!-- Twin Gold Rotary Barrels -->
-      <rect x="-30" y="-84" width="20" height="72" rx="5" fill="url(#gGold)" stroke="${INK}" stroke-width="3.8"/>
-      <rect x="10" y="-84" width="20" height="72" rx="5" fill="url(#gGold)" stroke="${INK}" stroke-width="3.8"/>
-      <line x1="-20" y1="-82" x2="-20" y2="-16" stroke="${INK}" stroke-width="2.6"/>
-      <line x1="20" y1="-82" x2="20" y2="-16" stroke="${INK}" stroke-width="2.6"/>
-      <!-- Cooling Rings -->
-      <rect x="-33" y="-68" width="26" height="8" rx="2" fill="#451a03" stroke="${INK}" stroke-width="2.4"/>
-      <rect x="7" y="-68" width="26" height="8" rx="2" fill="#451a03" stroke="${INK}" stroke-width="2.4"/>
-      <rect x="-33" y="-44" width="26" height="8" rx="2" fill="#451a03" stroke="${INK}" stroke-width="2.4"/>
-      <rect x="7" y="-44" width="26" height="8" rx="2" fill="#451a03" stroke="${INK}" stroke-width="2.4"/>
-      <!-- Golden Turret Receiver & Operator -->
-      <rect x="-38" y="-22" width="76" height="46" rx="14" fill="url(#gGold)" stroke="${INK}" stroke-width="4.2"/>
-      <circle cx="0" cy="12" r="22" fill="#1e293b" stroke="${INK}" stroke-width="4"/>
-      <path d="M-15,4 Q0,-4 15,4 L13,14 Q0,18 -13,14 Z" fill="#facc15" stroke="${INK}" stroke-width="2.6"/>
-    </g>`;
-    return {
-      name: `gun_${skin}`,
-      w: 128,
-      h: 144,
-      svg: svgWrap(128, 144, body, defs),
-      anchor: { x: 0.5, y: 0.64 },
-    };
-  }
-
-  if (skin === 'pulse_carbine') {
-    const defs = `
-      <linearGradient id="gPulse" x1="0" y1="0" x2="1" y2="0">
-        <stop offset="0%" stop-color="#0369a1"/><stop offset="50%" stop-color="#38bdf8"/><stop offset="100%" stop-color="#0c4a6e"/>
-      </linearGradient>`;
-    const body = `
-    <g transform="translate(60, 92)">
-      <!-- Glowing Electromagnetic Core Channel -->
-      <rect x="-7" y="-84" width="14" height="72" rx="4" fill="#e0f2fe"/>
-      <!-- Twin Rail Forks -->
-      <rect x="-22" y="-86" width="13" height="76" rx="4" fill="url(#gPulse)" stroke="${INK}" stroke-width="3.6"/>
-      <rect x="9" y="-86" width="13" height="76" rx="4" fill="url(#gPulse)" stroke="${INK}" stroke-width="3.6"/>
-      <!-- Induction Coils -->
-      <rect x="-25" y="-66" width="50" height="7" rx="3" fill="#7dd3fc" stroke="${INK}" stroke-width="2.4"/>
-      <rect x="-25" y="-44" width="50" height="7" rx="3" fill="#7dd3fc" stroke="${INK}" stroke-width="2.4"/>
-      <!-- Sleek Housing + Cyber Visor -->
-      <polygon points="-34,-18 34,-18 40,22 -40,22" fill="#0f172a" stroke="${INK}" stroke-width="4.2" stroke-linejoin="round"/>
-      <circle cx="0" cy="12" r="21" fill="url(#gPulse)" stroke="${INK}" stroke-width="3.8"/>
-      <path d="M-15,5 L15,5 L11,15 L-11,15 Z" fill="#e0f2fe" stroke="${INK}" stroke-width="2.4"/>
-    </g>`;
-    return {
-      name: `gun_${skin}`,
-      w: 120,
-      h: 144,
-      svg: svgWrap(120, 144, body, defs),
-      anchor: { x: 0.5, y: 0.64 },
-    };
-  }
-
-  // frostfire_twin
-  const defs = `
-    <linearGradient id="gCryo" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#0284c7"/><stop offset="50%" stop-color="#7dd3fc"/><stop offset="100%" stop-color="#0369a1"/>
-    </linearGradient>
-    <linearGradient id="gPyro" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#c2410c"/><stop offset="50%" stop-color="#fb923c"/><stop offset="100%" stop-color="#9a3412"/>
-    </linearGradient>`;
-  const body = `
-  <g transform="translate(68, 92)">
-    <!-- Left Cryo Barrel -->
-    <rect x="-34" y="-86" width="24" height="74" rx="7" fill="url(#gCryo)" stroke="${INK}" stroke-width="4"/>
-    <rect x="-28" y="-76" width="12" height="50" rx="4" fill="#e0f2fe" opacity="0.8"/>
-    <!-- Right Pyro Barrel -->
-    <rect x="10" y="-86" width="24" height="74" rx="7" fill="url(#gPyro)" stroke="${INK}" stroke-width="4"/>
-    <rect x="16" y="-76" width="12" height="50" rx="4" fill="#fef08a" opacity="0.85"/>
-    <!-- Dual Reactor Chassis -->
-    <rect x="-42" y="-22" width="84" height="48" rx="16" fill="#1e293b" stroke="${INK}" stroke-width="4.4"/>
-    <path d="M-36,-16 L0,-16 L0,20 L-36,20 Z" fill="#0284c7" opacity="0.5"/>
-    <path d="M0,-16 L36,-16 L36,20 L0,20 Z" fill="#ea580c" opacity="0.5"/>
-    <!-- Twin Core Operator Helmet -->
-    <circle cx="0" cy="12" r="22" fill="#0f172a" stroke="${INK}" stroke-width="4"/>
-    <path d="M-15,4 L0,4 L0,16 L-13,14 Z" fill="#38bdf8"/>
-    <path d="M0,4 L15,4 L13,14 L0,16 Z" fill="#fb923c"/>
-  </g>`;
-  return {
-    name: `gun_${skin}`,
-    w: 136,
-    h: 144,
-    svg: svgWrap(136, 144, body, defs),
-    anchor: { x: 0.5, y: 0.64 },
-  };
+  return svgWrap(
+    540,
+    118,
+    `<!-- Severe structural breaches, glowing red fissures & emergency alert wash -->
+     <rect x="0" y="0" width="540" height="118" fill="#dc2626" opacity="0.16"/>
+     <ellipse cx="102" cy="68" rx="54" ry="28" fill="url(#wcSc)"/>
+     <ellipse cx="268" cy="64" rx="58" ry="30" fill="url(#wcSc)"/>
+     <ellipse cx="428" cy="70" rx="50" ry="26" fill="url(#wcSc)"/>
+     <!-- Deep jagged fractures -->
+     <path d="M74,34 L100,66 L86,96 L116,110 M100,66 L132,56 M240,32 L268,62 L250,98 M268,62 L302,72 M404,36 L428,68 L414,102 M428,68 L458,60" fill="none" stroke="#050608" stroke-width="4.8" stroke-linecap="round" stroke-linejoin="round"/>
+     <!-- Molten/red alarm cracks -->
+     <path d="M82,42 L100,66 L90,90 M248,40 L268,62 L256,88 M410,44 L428,68 L418,92" fill="none" stroke="#ef4444" stroke-width="2.4" stroke-linecap="round" opacity="0.92"/>
+     <path d="M98,66 L118,52 M268,62 L286,48 M428,68 L444,54" stroke="#fef08a" stroke-width="2" stroke-linecap="round" opacity="0.9"/>
+     <!-- Red alert fence glow -->
+     <rect x="0" y="34" width="540" height="22" fill="#ef4444" opacity="0.28"/>`,
+    `<radialGradient id="wcSc" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="#040508" stop-opacity="0.88"/><stop offset="52%" stop-color="#070709" stop-opacity="0.52"/><stop offset="100%" stop-color="#070709" stop-opacity="0"/></radialGradient>`,
+  );
 }
 
-function makeMuzzleFlash(f: number): SpriteSpec {
-  const scale = f === 0 ? 1.0 : 0.85;
-  const rot = f === 0 ? 0 : 22;
-  const defs = `
-    <radialGradient id="mfG${f}" cx="50%" cy="75%" r="60%">
-      <stop offset="0%" stop-color="#ffffff"/><stop offset="40%" stop-color="#fef08a"/><stop offset="78%" stop-color="#f97316"/><stop offset="100%" stop-color="#f97316" stop-opacity="0"/>
-    </radialGradient>`;
-  const body = `
-  <g transform="translate(40, 72) scale(${scale}) rotate(${rot})">
-    <ellipse cx="0" cy="-24" rx="28" ry="42" fill="url(#mfG${f})"/>
-    <polygon points="0,-68 10,-22 32,-34 14,-8 28,4 0,-8 -28,4 -14,-8 -32,-34 -10,-22" fill="#fffbeb" opacity="0.95"/>
-  </g>`;
+function makeMuzzleFlash(f: number): AtlasEntrySpec {
   return {
     name: `muzzle_flash_${f}`,
-    w: 80,
-    h: 96,
-    svg: svgWrap(80, 96, body, defs),
+    w: 96,
+    h: 112,
+    image: renderMuzzleFlash(96, 112, f),
     anchor: { x: 0.5, y: 0.78 },
   };
 }
 
-// ============================================================================
-// 4. Wall 3 States (544 × 112) — Bastion Wall with High-Voltage Fence & Rivets
-// ============================================================================
-
-function makeWallState(state: 'ok' | 'damaged' | 'critical'): SpriteSpec {
-  const wireColor = state === 'ok' ? '#38bdf8' : state === 'damaged' ? '#f59e0b' : '#ef4444';
-  const lampColor = state === 'ok' ? '#22d3ee' : state === 'damaged' ? '#f59e0b' : '#ff2e4d';
-
-  const defs = `
-    <linearGradient id="wlTop_${state}" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#64748b"/><stop offset="100%" stop-color="#334155"/>
-    </linearGradient>
-    <linearGradient id="wlFace_${state}" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#334155"/><stop offset="100%" stop-color="#1e293b"/>
-    </linearGradient>`;
-
-  const panels = Array.from({ length: 6 }, (_, i) => {
-    const px = 14 + i * 86;
-    return `
-      <rect x="${px}" y="38" width="76" height="58" rx="6" fill="url(#wlFace_${state})" stroke="${INK}" stroke-width="3.2"/>
-      <circle cx="${px + 10}" cy="48" r="3" fill="#94a3b8" stroke="${INK}" stroke-width="1.4"/>
-      <circle cx="${px + 66}" cy="48" r="3" fill="#94a3b8" stroke="${INK}" stroke-width="1.4"/>
-      <circle cx="${px + 10}" cy="86" r="3" fill="#94a3b8" stroke="${INK}" stroke-width="1.4"/>
-      <circle cx="${px + 66}" cy="86" r="3" fill="#94a3b8" stroke="${INK}" stroke-width="1.4"/>
-      <rect x="${px + 24}" y="52" width="28" height="8" rx="3" fill="${lampColor}" opacity="${state === 'ok' ? 0.85 : 0.95}"/>`;
-  }).join('');
-
-  const cracks =
-    state === 'ok'
-      ? ''
-      : state === 'damaged'
-        ? `
-      <path d="M96,34 L112,58 L104,76 L124,94 M310,32 L294,54 L308,74 M440,36 L454,60 L446,84" fill="none" stroke="${INK}" stroke-width="4" stroke-linecap="round"/>
-      <ellipse cx="110" cy="54" rx="22" ry="12" fill="#0f172a" opacity="0.45"/>
-      <ellipse cx="448" cy="58" rx="18" ry="11" fill="#0f172a" opacity="0.45"/>`
-        : `
-      <path d="M84,26 L108,58 L96,86 L124,104 M218,28 L234,64 L214,98 M332,26 L312,62 L338,96 M436,28 L458,66 L442,100" fill="none" stroke="${INK}" stroke-width="5" stroke-linecap="round"/>
-      <path d="M84,26 L108,58 L96,86 M332,26 L312,62 L338,96" fill="none" stroke="#ef4444" stroke-width="2.2" opacity="0.85"/>
-      <ellipse cx="106" cy="60" rx="32" ry="18" fill="#09090b" opacity="0.6"/>
-      <ellipse cx="322" cy="62" rx="36" ry="20" fill="#09090b" opacity="0.6"/>
-      <ellipse cx="446" cy="64" rx="28" ry="16" fill="#09090b" opacity="0.55"/>`;
-
-  const wirePath =
-    state === 'critical'
-      ? 'M8,16 L112,12 L148,22 M198,20 L312,14 L350,24 M398,18 L536,14'
-      : 'M8,15 L536,15';
-
-  const body = `
-  <g>
-    <!-- High-Voltage Electric Fence Posts -->
-    ${Array.from({ length: 7 }, (_, i) => {
-      const x = 12 + i * 86;
-      return `<rect x="${x - 5}" y="4" width="10" height="28" rx="3" fill="#475569" stroke="${INK}" stroke-width="2.8"/>
-              <circle cx="${x}" cy="10" r="4.5" fill="${wireColor}"/>`;
-    }).join('')}
-    <!-- High-Voltage Wire Glow -->
-    <path d="${wirePath}" fill="none" stroke="${wireColor}" stroke-width="7" opacity="0.45" stroke-linecap="round"/>
-    <path d="${wirePath}" fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round"/>
-    <!-- Main Reinforced Wall Slab -->
-    <rect x="4" y="24" width="536" height="84" rx="8" fill="url(#wlTop_${state})" stroke="${INK}" stroke-width="4.5"/>
-    <!-- Caution Stripe Bar -->
-    <clipPath id="wlHz_${state}"><rect x="8" y="27" width="528" height="10" rx="2"/></clipPath>
-    <g clip-path="url(#wlHz_${state})">
-      <rect x="8" y="27" width="528" height="10" fill="#eab308"/>
-      ${Array.from({ length: 24 }, (_, i) => `<polygon points="${i * 24},37 ${i * 24 + 12},27 ${i * 24 + 22},27 ${i * 24 + 10},37" fill="#18181b"/>`).join('')}
-    </g>
-    <!-- Armored Wall Panels -->
-    ${panels}
-    ${cracks}
-  </g>`;
-  return { name: `wall_${state}`, w: 544, h: 112, svg: svgWrap(544, 112, body, defs) };
-}
-
-// ============================================================================
-// 5. Projectiles (pointing UP -Y) + 3 Electric Arcs (horizontal X)
-// ============================================================================
-
-function makeProjectiles(): SpriteSpec[] {
-  const list: SpriteSpec[] = [];
-
-  const bulletSpec = (
-    name: string,
-    w: number,
-    h: number,
-    outer: string,
-    inner: string,
-    tail: string,
-  ): SpriteSpec => ({
+function makeCompatTurretStubs(): AtlasEntrySpec[] {
+  // Compact compatibility frames required by atlasManifest (BattleScene renders hand-drawn hero_* sprites)
+  const makeStub = (name: string, accent: string): AtlasEntrySpec => ({
     name,
-    w,
-    h,
-    svg: svgWrap(
-      w,
-      h,
-      `<ellipse cx="${w / 2}" cy="${h * 0.52}" rx="${w * 0.34}" ry="${h * 0.44}" fill="${tail}" opacity="0.45"/>
-       <path d="M${w / 2},4 C${w * 0.8},14 ${w * 0.78},${h * 0.6} ${w / 2},${h - 4} C${w * 0.22},${h * 0.6} ${w * 0.2},14 ${w / 2},4 Z" fill="${outer}" stroke="${INK}" stroke-width="2.2"/>
-       <ellipse cx="${w / 2}" cy="${h * 0.34}" rx="${w * 0.16}" ry="${h * 0.22}" fill="${inner}"/>`,
-    ),
-  });
-
-  list.push(
-    bulletSpec('proj_bullet_physical', 32, 64, '#f59e0b', '#fef9c3', '#fbbf24'),
-    bulletSpec('proj_bullet_fire', 36, 68, '#f97316', '#fef08a', '#ef4444'),
-    bulletSpec('proj_bullet_ice', 36, 68, '#38bdf8', '#f0f9ff', '#0284c7'),
-    bulletSpec('proj_bullet_electric', 36, 68, '#a855f7', '#f5d0fe', '#38bdf8'),
-    bulletSpec('proj_bullet_gatling', 32, 68, '#facc15', '#ffffff', '#f59e0b'),
-    bulletSpec('proj_bullet_pulse', 36, 72, '#06b6d4', '#ffffff', '#38bdf8'),
-    bulletSpec('proj_bullet_split', 28, 44, '#fbbf24', '#ffffff', '#f97316'),
-  );
-
-  // Frostfire dual-helix bullet
-  list.push({
-    name: 'proj_bullet_frostfire',
-    w: 40,
-    h: 72,
-    svg: svgWrap(
-      40,
-      72,
-      `<path d="M16,6 C8,24 10,48 16,66 L20,66 L20,6 Z" fill="#38bdf8" stroke="${INK}" stroke-width="2"/>
-       <path d="M24,6 C32,24 30,48 24,66 L20,66 L20,6 Z" fill="#f97316" stroke="${INK}" stroke-width="2"/>
-       <ellipse cx="20" cy="24" rx="5" ry="14" fill="#ffffff"/>`,
-    ),
-  });
-
-  // Wind blade (crescent pointing UP)
-  list.push({
-    name: 'proj_wind_blade',
-    w: 76,
-    h: 44,
-    svg: svgWrap(
-      76,
-      44,
-      `<path d="M6,34 C16,6 60,6 70,34 C56,22 20,22 6,34 Z" fill="#34d399" stroke="${INK}" stroke-width="3" stroke-linejoin="round"/>
-       <path d="M14,27 C24,11 52,11 62,27 C48,20 28,20 14,27 Z" fill="#d1fae5"/>`,
-    ),
-  });
-
-  // Thermobaric Rocket
-  list.push({
-    name: 'proj_thermobaric',
-    w: 56,
-    h: 76,
-    svg: svgWrap(
-      56,
-      76,
-      `<ellipse cx="28" cy="60" rx="14" ry="14" fill="#f97316" opacity="0.7"/>
-       <ellipse cx="28" cy="58" rx="8" ry="10" fill="#fef08a"/>
-       <polygon points="10,44 20,30 20,50" fill="#dc2626" stroke="${INK}" stroke-width="2.6"/>
-       <polygon points="46,44 36,30 36,50" fill="#dc2626" stroke="${INK}" stroke-width="2.6"/>
-       <path d="M28,4 C39,14 40,34 38,52 L18,52 C16,34 17,14 28,4 Z" fill="#ea580c" stroke="${INK}" stroke-width="3.2"/>
-       <rect x="19" y="24" width="18" height="9" fill="#facc15" stroke="${INK}" stroke-width="2"/>
-       <ellipse cx="28" cy="18" rx="4" ry="6" fill="#ffedd5" opacity="0.8"/>`,
-    ),
-  });
-
-  // Dry Ice Lance
-  list.push({
-    name: 'proj_dry_ice',
-    w: 52,
-    h: 72,
-    svg: svgWrap(
-      52,
-      72,
-      `<polygon points="26,3 42,28 34,64 26,56 18,64 10,28" fill="#38bdf8" stroke="${INK}" stroke-width="3.2" stroke-linejoin="round"/>
-       <polygon points="26,8 35,28 26,50 17,28" fill="#e0f2fe"/>
-       <line x1="26" y1="8" x2="26" y2="52" stroke="#ffffff" stroke-width="2.5"/>`,
-    ),
-  });
-
-  // Drone Bombs (standard, napalm, cryo)
-  const makeBomb = (name: string, bodyColor: string, bandColor: string, glow: string): SpriteSpec => ({
-    name,
-    w: 48,
-    h: 60,
-    svg: svgWrap(
-      48,
-      60,
-      `<circle cx="24" cy="34" r="20" fill="${glow}" opacity="0.4"/>
-       <polygon points="12,14 24,4 36,14" fill="#475569" stroke="${INK}" stroke-width="2.6"/>
-       <ellipse cx="24" cy="34" rx="14" ry="19" fill="${bodyColor}" stroke="${INK}" stroke-width="3.2"/>
-       <rect x="11" y="28" width="26" height="8" rx="2" fill="${bandColor}" stroke="${INK}" stroke-width="2"/>
-       <circle cx="24" cy="44" r="4" fill="#ffffff" opacity="0.8"/>`,
-    ),
-  });
-  list.push(
-    makeBomb('proj_drone_bomb', '#64748b', '#facc15', '#fbbf24'),
-    makeBomb('proj_napalm_bomb', '#dc2626', '#fef08a', '#f97316'),
-    makeBomb('proj_cryo_bomb', '#0284c7', '#e0f2fe', '#38bdf8'),
-  );
-
-  // Enemy Spit & Boss Volt Orb
-  list.push({
-    name: 'proj_enemy_spit',
-    w: 44,
-    h: 44,
-    svg: svgWrap(
-      44,
-      44,
-      `<circle cx="22" cy="22" r="18" fill="#84cc16" opacity="0.4"/>
-       <circle cx="22" cy="22" r="13" fill="#65a30d" stroke="${INK}" stroke-width="3"/>
-       <circle cx="18" cy="18" r="4.5" fill="#d9f99d"/>
-       <circle cx="27" cy="26" r="2.5" fill="#bef264"/>`,
-    ),
-  });
-  list.push({
-    name: 'proj_enemy_volt',
-    w: 48,
-    h: 48,
-    svg: svgWrap(
-      48,
-      48,
-      `<circle cx="24" cy="24" r="21" fill="#a855f7" opacity="0.5"/>
-       <circle cx="24" cy="24" r="14" fill="#e879f9" stroke="${INK}" stroke-width="3"/>
-       <path d="M10,24 L18,16 L24,26 L32,14 L38,24" fill="none" stroke="#ffffff" stroke-width="3" stroke-linecap="round"/>`,
-    ),
-  });
-
-  // 3 Distinct Jagged Electric Arcs (256 × 64, horizontal left->right for zero-Graphics batched stretching!)
-  const arcPaths = [
-    {
-      main: 'M4,32 L34,20 L60,42 L94,16 L128,44 L162,18 L194,40 L226,22 L252,32',
-      branch1: 'M60,42 L78,56',
-      branch2: 'M162,18 L184,6',
-    },
-    {
-      main: 'M4,32 L28,44 L66,14 L102,46 L140,18 L174,46 L210,16 L236,38 L252,32',
-      branch1: 'M102,46 L122,58',
-      branch2: 'M140,18 L156,6',
-    },
-    {
-      main: 'M4,32 L40,26 L72,46 L108,12 L138,38 L176,14 L208,44 L234,24 L252,32',
-      branch1: 'M72,46 L56,58',
-      branch2: 'M176,14 L198,8',
-    },
-  ];
-  arcPaths.forEach((ap, i) => {
-    list.push({
-      name: `arc_${i}`,
-      w: 256,
-      h: 64,
-      svg: svgWrap(
-        256,
-        64,
-        `<path d="${ap.main}" fill="none" stroke="#a855f7" stroke-width="14" stroke-linecap="round" stroke-linejoin="round" opacity="0.45"/>
-         <path d="${ap.main}" fill="none" stroke="#38bdf8" stroke-width="8" stroke-linecap="round" stroke-linejoin="round" opacity="0.8"/>
-         <path d="${ap.branch1} ${ap.branch2}" fill="none" stroke="#38bdf8" stroke-width="5" stroke-linecap="round" opacity="0.7"/>
-         <path d="${ap.main}" fill="none" stroke="#ffffff" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
-         <path d="${ap.branch1} ${ap.branch2}" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round"/>`,
-      ),
-      anchor: { x: 0, y: 0.5 },
-    });
-  });
-
-  return list;
-}
-
-// ============================================================================
-// 6. Hazards, Vehicles, Lasers, Drones, Overlays & Particles
-// ============================================================================
-
-function makeHazardsAndFx(): SpriteSpec[] {
-  const list: SpriteSpec[] = [];
-
-  // Cyclones (3 variants)
-  const makeVortex = (name: string, outer: string, mid: string, core: string): SpriteSpec => ({
-    name,
-    w: 144,
-    h: 144,
-    svg: svgWrap(
-      144,
-      144,
-      `<g transform="translate(72, 72)">
-         <circle cx="0" cy="0" r="64" fill="${outer}" opacity="0.22"/>
-         <path d="M-52,-12 C-42,-54 32,-62 56,-20 C68,2 50,48 16,56" fill="none" stroke="${outer}" stroke-width="11" stroke-linecap="round" opacity="0.85"/>
-         <path d="M52,12 C42,54 -32,62 -56,20 C-68,-2 -50,-48 -16,-56" fill="none" stroke="${mid}" stroke-width="9" stroke-linecap="round" opacity="0.9"/>
-         <path d="M-32,-8 C-24,-34 20,-38 34,-12 C42,4 28,30 8,34" fill="none" stroke="${core}" stroke-width="6" stroke-linecap="round"/>
-         <circle cx="0" cy="0" r="14" fill="${core}" opacity="0.85"/>
-       </g>`,
-    ),
-  });
-  list.push(
-    makeVortex('haz_cyclone', '#10b981', '#34d399', '#d1fae5'),
-    makeVortex('haz_fire_tornado', '#dc2626', '#f97316', '#fef08a'),
-    makeVortex('haz_blizzard_vortex', '#0284c7', '#38bdf8', '#f0f9ff'),
-  );
-
-  // Ground zones (fire_zone, scorched_trail, cryo_mist)
-  list.push({
-    name: 'haz_fire_zone',
-    w: 160,
-    h: 160,
-    svg: svgWrap(
-      160,
-      160,
-      `<defs><radialGradient id="fzG" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="#fef08a" stop-opacity="0.9"/><stop offset="50%" stop-color="#f97316" stop-opacity="0.72"/><stop offset="100%" stop-color="#b91c1c" stop-opacity="0"/></radialGradient></defs>
-       <circle cx="80" cy="80" r="76" fill="url(#fzG)"/>
-       <path d="M40,94 Q48,60 62,80 Q74,40 88,78 Q106,54 118,92 Q96,116 62,114 Z" fill="#fb923c" opacity="0.75"/>
-       <path d="M54,96 Q68,66 80,86 Q94,62 104,96 Z" fill="#fef08a" opacity="0.85"/>`,
-    ),
-  });
-  list.push({
-    name: 'haz_scorched_trail',
-    w: 144,
-    h: 144,
-    svg: svgWrap(
-      144,
-      144,
-      `<defs><radialGradient id="stG" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="#f97316" stop-opacity="0.75"/><stop offset="55%" stop-color="#451a03" stop-opacity="0.7"/><stop offset="100%" stop-color="#1c1917" stop-opacity="0"/></radialGradient></defs>
-       <ellipse cx="72" cy="72" rx="64" ry="66" fill="url(#stG)"/>
-       <path d="M46,24 L46,120 M98,24 L98,120" stroke="#fb923c" stroke-width="8" stroke-dasharray="12 10" stroke-linecap="round" opacity="0.7"/>`,
-    ),
-  });
-  list.push({
-    name: 'haz_cryo_mist',
-    w: 160,
-    h: 160,
-    svg: svgWrap(
-      160,
-      160,
-      `<defs><radialGradient id="cmG" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="#e0f2fe" stop-opacity="0.85"/><stop offset="55%" stop-color="#38bdf8" stop-opacity="0.55"/><stop offset="100%" stop-color="#0369a1" stop-opacity="0"/></radialGradient></defs>
-       <circle cx="80" cy="80" r="76" fill="url(#cmG)"/>
-       <path d="M80,22 L80,138 M22,80 L138,80 M38,38 L122,122 M122,38 L38,122" stroke="#e0f2fe" stroke-width="3.5" stroke-linecap="round" opacity="0.65"/>`,
-    ),
-  });
-
-  // Ball Lightning
-  list.push({
-    name: 'haz_ball_lightning',
-    w: 112,
-    h: 112,
-    svg: svgWrap(
-      112,
-      112,
-      `<defs><radialGradient id="blG" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="#ffffff"/><stop offset="35%" stop-color="#38bdf8"/><stop offset="72%" stop-color="#a855f7" stop-opacity="0.75"/><stop offset="100%" stop-color="#581c87" stop-opacity="0"/></radialGradient></defs>
-       <circle cx="56" cy="56" r="52" fill="url(#blG)"/>
-       <circle cx="56" cy="56" r="22" fill="#e0f2fe" opacity="0.95"/>
-       <path d="M18,48 L36,36 L48,54 L66,34 L82,52 L96,42 M26,74 L44,62 L62,78 L86,66" fill="none" stroke="#ffffff" stroke-width="3.2" stroke-linecap="round"/>`,
-    ),
-  });
-
-  // Laser Beam Segments (vertical: width = thickness, height = stretchable length)
-  list.push({
-    name: 'beam_segment',
     w: 64,
-    h: 128,
+    h: 64,
     svg: svgWrap(
       64,
-      128,
-      `<defs><linearGradient id="bmSeg" x1="0" y1="0" x2="1" y2="0">
-         <stop offset="0%" stop-color="#ec4899" stop-opacity="0"/>
-         <stop offset="22%" stop-color="#f472b6" stop-opacity="0.85"/>
-         <stop offset="50%" stop-color="#ffffff" stop-opacity="1"/>
-         <stop offset="78%" stop-color="#f472b6" stop-opacity="0.85"/>
-         <stop offset="100%" stop-color="#ec4899" stop-opacity="0"/>
-       </linearGradient></defs>
-       <rect x="0" y="0" width="64" height="128" fill="url(#bmSeg)"/>`,
+      64,
+      `<circle cx="32" cy="34" r="22" fill="#334155" stroke="${INK}" stroke-width="3"/>
+       <rect x="26" y="6" width="12" height="32" rx="4" fill="${accent}" stroke="${INK}" stroke-width="2.5"/>`,
     ),
   });
-  list.push({
-    name: 'beam_orbital',
-    w: 96,
-    h: 128,
-    svg: svgWrap(
-      96,
-      128,
-      `<defs><linearGradient id="bmOrb" x1="0" y1="0" x2="1" y2="0">
-         <stop offset="0%" stop-color="#a855f7" stop-opacity="0"/>
-         <stop offset="18%" stop-color="#ec4899" stop-opacity="0.8"/>
-         <stop offset="38%" stop-color="#fef08a" stop-opacity="0.95"/>
-         <stop offset="50%" stop-color="#ffffff" stop-opacity="1"/>
-         <stop offset="62%" stop-color="#fef08a" stop-opacity="0.95"/>
-         <stop offset="82%" stop-color="#ec4899" stop-opacity="0.8"/>
-         <stop offset="100%" stop-color="#a855f7" stop-opacity="0"/>
-       </linearGradient></defs>
-       <rect x="0" y="0" width="96" height="128" fill="url(#bmOrb)"/>`,
-    ),
-  });
-  list.push({
-    name: 'beam_cap',
-    w: 96,
-    h: 96,
-    svg: svgWrap(
-      96,
-      96,
-      `<defs><radialGradient id="bmCap" cx="50%" cy="50%" r="50%">
-         <stop offset="0%" stop-color="#ffffff"/><stop offset="40%" stop-color="#f472b6"/><stop offset="100%" stop-color="#ec4899" stop-opacity="0"/>
-       </radialGradient></defs>
-       <circle cx="48" cy="48" r="46" fill="url(#bmCap)"/>`,
-    ),
-  });
-
-  // Armored Car (pointing UP -Y)
-  list.push({
-    name: 'veh_armored_car',
-    w: 112,
-    h: 160,
-    svg: svgWrap(
-      112,
-      160,
-      `<defs><linearGradient id="acHull" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#475569"/><stop offset="50%" stop-color="#94a3b8"/><stop offset="100%" stop-color="#334155"/></linearGradient></defs>
-       <g transform="translate(56, 84)">
-         <!-- 6 Rugged Tires -->
-         <rect x="-46" y="-44" width="16" height="24" rx="5" fill="#18181b" stroke="${INK}" stroke-width="3"/>
-         <rect x="30" y="-44" width="16" height="24" rx="5" fill="#18181b" stroke="${INK}" stroke-width="3"/>
-         <rect x="-46" y="-8" width="16" height="24" rx="5" fill="#18181b" stroke="${INK}" stroke-width="3"/>
-         <rect x="30" y="-8" width="16" height="24" rx="5" fill="#18181b" stroke="${INK}" stroke-width="3"/>
-         <rect x="-46" y="28" width="16" height="24" rx="5" fill="#18181b" stroke="${INK}" stroke-width="3"/>
-         <rect x="30" y="28" width="16" height="24" rx="5" fill="#18181b" stroke="${INK}" stroke-width="3"/>
-         <!-- Armored Body -->
-         <rect x="-34" y="-54" width="68" height="114" rx="14" fill="url(#acHull)" stroke="${INK}" stroke-width="4.2"/>
-         <!-- Ramming Plow Front -->
-         <polygon points="-44,-46 0,-74 44,-46 36,-32 -36,-32" fill="#f59e0b" stroke="${INK}" stroke-width="4" stroke-linejoin="round"/>
-         <!-- Armored Windshield -->
-         <polygon points="-24,-22 24,-22 20,-4 -20,-4" fill="#0f172a" stroke="${INK}" stroke-width="2.6"/>
-         <line x1="-16" y1="-16" x2="16" y2="-16" stroke="#38bdf8" stroke-width="3" opacity="0.8"/>
-         <!-- Roof Turret -->
-         <circle cx="0" cy="20" r="18" fill="#334155" stroke="${INK}" stroke-width="3.6"/>
-         <rect x="-5" y="-4" width="10" height="24" rx="3" fill="#1e293b" stroke="${INK}" stroke-width="2.6"/>
-       </g>`,
-    ),
-  });
-
-  // Doomsday Flagship Tank (pointing UP -Y)
-  list.push({
-    name: 'veh_doomsday_tank',
-    w: 136,
-    h: 192,
-    svg: svgWrap(
-      136,
-      192,
-      `<defs><linearGradient id="dtHull" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#b45309"/><stop offset="50%" stop-color="#f59e0b"/><stop offset="100%" stop-color="#78350f"/></linearGradient></defs>
-       <g transform="translate(68, 102)">
-         <!-- Heavy Tank Treads -->
-         <rect x="-56" y="-62" width="24" height="132" rx="8" fill="#18181b" stroke="${INK}" stroke-width="4"/>
-         <rect x="32" y="-62" width="24" height="132" rx="8" fill="#18181b" stroke="${INK}" stroke-width="4"/>
-         <!-- Tank Hull -->
-         <rect x="-40" y="-68" width="80" height="140" rx="14" fill="url(#dtHull)" stroke="${INK}" stroke-width="4.5"/>
-         <!-- Spiked Siege Ram -->
-         <polygon points="-50,-64 0,-92 50,-64 40,-48 -40,-48" fill="#dc2626" stroke="${INK}" stroke-width="4"/>
-         <!-- Dual Heavy Cannons -->
-         <rect x="-18" y="-88" width="12" height="72" rx="4" fill="#334155" stroke="${INK}" stroke-width="3.5"/>
-         <rect x="6" y="-88" width="12" height="72" rx="4" fill="#334155" stroke="${INK}" stroke-width="3.5"/>
-         <!-- Turret Dome & Reactor -->
-         <rect x="-28" y="-14" width="56" height="58" rx="16" fill="#1e293b" stroke="${INK}" stroke-width="4.2"/>
-         <circle cx="0" cy="14" r="14" fill="#fef08a" stroke="${INK}" stroke-width="3"/>
-         <circle cx="0" cy="14" r="7" fill="#ef4444"/>
-       </g>`,
-    ),
-  });
-
-  // Cruise Drone × 2 rotor frames
-  for (let f = 0; f < 2; f++) {
-    const rotA = f === 0 ? 15 : 60;
-    list.push({
-      name: `veh_drone_${f}`,
-      w: 96,
-      h: 80,
-      svg: svgWrap(
-        96,
-        80,
-        `<g transform="translate(48, 40)">
-           <!-- X-Frame Arms -->
-           <line x1="-30" y1="-22" x2="30" y2="22" stroke="${INK}" stroke-width="8" stroke-linecap="round"/>
-           <line x1="30" y1="-22" x2="-30" y2="22" stroke="${INK}" stroke-width="8" stroke-linecap="round"/>
-           <line x1="-30" y1="-22" x2="30" y2="22" stroke="#64748b" stroke-width="4" stroke-linecap="round"/>
-           <line x1="30" y1="-22" x2="-30" y2="22" stroke="#64748b" stroke-width="4" stroke-linecap="round"/>
-           <!-- 4 Spinning Rotors -->
-           ${[
-             [-30, -22],
-             [30, -22],
-             [-30, 22],
-             [30, 22],
-           ]
-             .map(
-               ([rx, ry]) => `
-             <g transform="translate(${rx}, ${ry}) rotate(${rotA})">
-               <circle cx="0" cy="0" r="14" fill="#38bdf8" opacity="0.26" stroke="#7dd3fc" stroke-width="2"/>
-               <line x1="-12" y1="0" x2="12" y2="0" stroke="#e2e8f0" stroke-width="3" stroke-linecap="round"/>
-               <line x1="0" y1="-12" x2="0" y2="12" stroke="#e2e8f0" stroke-width="3" stroke-linecap="round"/>
-               <circle cx="0" cy="0" r="3.5" fill="${INK}"/>
-             </g>`,
-             )
-             .join('')}
-           <!-- Central Drone Pod -->
-           <polygon points="0,-18 20,-4 14,18 -14,18 -20,-4" fill="#334155" stroke="${INK}" stroke-width="3.5" stroke-linejoin="round"/>
-           <circle cx="0" cy="-2" r="7" fill="#38bdf8" stroke="${INK}" stroke-width="2.2"/>
-           <circle cx="0" cy="-2" r="2.8" fill="#ffffff"/>
-         </g>`,
-      ),
-    });
-  }
-
-  // Status Overlays: Ice Shell, Burn, Shock, Boss Shield
-  list.push({
-    name: 'fx_ice_shell',
-    w: 112,
-    h: 112,
-    svg: svgWrap(
-      112,
-      112,
-      `<polygon points="56,6 92,26 102,74 78,104 34,104 10,74 20,26" fill="#38bdf8" fill-opacity="0.38" stroke="#bae6fd" stroke-width="4" stroke-linejoin="round"/>
-       <polygon points="56,14 82,34 72,88 32,76 26,34" fill="#e0f2fe" fill-opacity="0.28"/>
-       <path d="M56,8 L48,54 L88,70 M48,54 L16,72" fill="none" stroke="#ffffff" stroke-width="2.6" opacity="0.8"/>`,
-    ),
-  });
-  list.push({
-    name: 'fx_burn',
-    w: 96,
-    h: 96,
-    svg: svgWrap(
-      96,
-      96,
-      `<path d="M22,82 C12,56 26,34 38,48 C40,22 56,10 62,36 C74,24 84,48 76,82 C62,90 34,90 22,82 Z" fill="#f97316" fill-opacity="0.72"/>
-       <path d="M32,82 C28,62 40,46 48,56 C52,36 64,44 66,82 Z" fill="#fef08a" fill-opacity="0.88"/>`,
-    ),
-  });
-  list.push({
-    name: 'fx_shock',
-    w: 112,
-    h: 112,
-    svg: svgWrap(
-      112,
-      112,
-      `<circle cx="56" cy="56" r="44" fill="none" stroke="#a855f7" stroke-width="6" stroke-dasharray="14 10" opacity="0.75"/>
-       <path d="M16,44 L34,26 L44,40 M96,68 L78,86 L68,72 M42,16 L58,28 L70,16 M42,96 L58,84 L70,96" fill="none" stroke="#e0f2fe" stroke-width="3.5" stroke-linecap="round"/>`,
-    ),
-  });
-  list.push({
-    name: 'fx_boss_shield',
-    w: 208,
-    h: 208,
-    svg: svgWrap(
-      208,
-      208,
-      `<defs><radialGradient id="bsG" cx="50%" cy="50%" r="50%"><stop offset="55%" stop-color="#38bdf8" stop-opacity="0.06"/><stop offset="85%" stop-color="#38bdf8" stop-opacity="0.38"/><stop offset="100%" stop-color="#e0f2fe" stop-opacity="0.88"/></radialGradient></defs>
-       <circle cx="104" cy="104" r="96" fill="url(#bsG)" stroke="#bae6fd" stroke-width="5"/>
-       <polygon points="104,16 180,60 180,148 104,192 28,148 28,60" fill="none" stroke="#e0f2fe" stroke-width="3" opacity="0.65"/>`,
-    ),
-  });
-
-  // Ground Shadow Ellipse
-  list.push({
-    name: 'shadow_ellipse',
-    w: 96,
-    h: 48,
-    svg: svgWrap(
-      96,
-      48,
-      `<defs><radialGradient id="shG" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="#04070d" stop-opacity="0.68"/><stop offset="68%" stop-color="#04070d" stop-opacity="0.35"/><stop offset="100%" stop-color="#04070d" stop-opacity="0"/></radialGradient></defs>
-       <ellipse cx="48" cy="24" rx="44" ry="20" fill="url(#shG)"/>`,
-    ),
-  });
-
-  // Click-to-Focus Tactical Reticle
-  list.push({
-    name: 'focus_reticle',
-    w: 112,
-    h: 112,
-    svg: svgWrap(
-      112,
-      112,
-      `<g transform="translate(56, 56)">
-         <circle cx="0" cy="0" r="34" fill="none" stroke="#ef4444" stroke-width="4" stroke-dasharray="14 8"/>
-         <circle cx="0" cy="0" r="20" fill="none" stroke="#fef08a" stroke-width="2.5" opacity="0.9"/>
-         <path d="M-48,0 L-26,0 M26,0 L48,0 M0,-48 L0,-26 M0,26 L0,48" stroke="#ef4444" stroke-width="5" stroke-linecap="round"/>
-         <circle cx="0" cy="0" r="5" fill="#fef08a"/>
-       </g>`,
-    ),
-  });
-
-  // Shockwave Ring & Explosion Glow
-  list.push({
-    name: 'fx_ring_shockwave',
-    w: 192,
-    h: 192,
-    svg: svgWrap(
-      192,
-      192,
-      `<defs><radialGradient id="swG" cx="50%" cy="50%" r="50%">
-         <stop offset="62%" stop-color="#ffffff" stop-opacity="0"/>
-         <stop offset="82%" stop-color="#ffffff" stop-opacity="0.72"/>
-         <stop offset="92%" stop-color="#ffffff" stop-opacity="1"/>
-         <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
-       </radialGradient></defs>
-       <circle cx="96" cy="96" r="92" fill="url(#swG)"/>`,
-    ),
-  });
-  list.push({
-    name: 'fx_explosion_glow',
-    w: 144,
-    h: 144,
-    svg: svgWrap(
-      144,
-      144,
-      `<defs><radialGradient id="egG" cx="50%" cy="50%" r="50%">
-         <stop offset="0%" stop-color="#ffffff"/><stop offset="35%" stop-color="#fef08a"/><stop offset="70%" stop-color="#f97316" stop-opacity="0.6"/><stop offset="100%" stop-color="#ef4444" stop-opacity="0"/>
-       </radialGradient></defs>
-       <circle cx="72" cy="72" r="68" fill="url(#egG)"/>
-       <polygon points="72,10 84,54 130,44 92,72 126,104 82,90 72,134 62,90 18,104 52,72 14,44 60,54" fill="#ffffff" opacity="0.6"/>`,
-    ),
-  });
-
-  // Particles + 16×16 white pixel for zero-drawcall-break HP bars
-  list.push(
+  return [
     {
-      name: 'fx_particle_ember',
-      w: 32,
-      h: 32,
+      name: 'turret_base',
+      w: 64,
+      h: 64,
       svg: svgWrap(
-        32,
-        32,
-        `<polygon points="16,2 28,16 16,30 4,16" fill="#ffffff"/><circle cx="16" cy="16" r="6" fill="#fef08a"/>`,
+        64,
+        64,
+        `<circle cx="32" cy="32" r="26" fill="#1e293b" stroke="${INK}" stroke-width="3"/>
+         <circle cx="32" cy="32" r="14" fill="#475569" stroke="${INK}" stroke-width="2"/>`,
       ),
     },
-    {
-      name: 'fx_particle_shard',
-      w: 32,
-      h: 32,
-      svg: svgWrap(
-        32,
-        32,
-        `<polygon points="16,2 28,14 20,30 6,22 8,8" fill="#ffffff" stroke="#e0f2fe" stroke-width="2"/>`,
-      ),
-    },
-    {
-      name: 'fx_particle_spark',
-      w: 40,
-      h: 20,
-      svg: svgWrap(
-        40,
-        20,
-        `<ellipse cx="20" cy="10" rx="18" ry="5" fill="#ffffff" opacity="0.95"/>`,
-      ),
-    },
-    {
-      name: 'fx_particle_smoke',
-      w: 48,
-      h: 48,
-      svg: svgWrap(
-        48,
-        48,
-        `<circle cx="20" cy="24" r="14" fill="#cbd5e1" opacity="0.75"/>
-         <circle cx="30" cy="22" r="12" fill="#e2e8f0" opacity="0.7"/>
-         <circle cx="24" cy="30" r="11" fill="#94a3b8" opacity="0.65"/>`,
-      ),
-    },
-    {
-      name: 'pixel_white',
-      w: 16,
-      h: 16,
-      svg: svgWrap(16, 16, `<rect x="0" y="0" width="16" height="16" fill="#ffffff"/>`),
-    },
-  );
-
-  return list;
+    makeStub('gun_standard_rifle', '#f59e0b'),
+    makeStub('gun_twin_gatling', '#facc15'),
+    makeStub('gun_pulse_carbine', '#38bdf8'),
+    makeStub('gun_frostfire_twin', '#fb923c'),
+  ];
 }
 
-// ============================================================================
-// 7. 4 Chapter Vertical Backgrounds (540 × 960, Low-Sat Wasteland Perspective)
-// ============================================================================
+function makeProjectilesAndVfx(): AtlasEntrySpec[] {
+  const list: AtlasEntrySpec[] = [];
 
-function makeChapterBackgroundSvg(chapter: 1 | 2 | 3 | 4): string {
-  const palettes = {
-    1: {
-      skyTop: '#241c1a',
-      skyBot: '#3c2b22',
-      soilL: '#3a2c24',
-      soilR: '#2c211b',
-      roadTop: '#2b2d34',
-      roadBot: '#1d2027',
-      stripe: '#8a6b38',
-      rail: '#5b463a',
-      glow: '#d97706',
-      crack: '#14161c',
+  // 1. Razor-sharp high-velocity glowing tracer needles (ZERO oval jellybeans!)
+  list.push(
+    {
+      name: 'proj_bullet_physical',
+      w: 32,
+      h: 88,
+      image: renderTracerNeedle(32, 88, [0.92, 0.34, 0.04], [0.99, 0.75, 0.14], [1.0, 0.99, 0.9], { seed: 101 }),
     },
-    2: {
-      skyTop: '#131629',
-      skyBot: '#211f3c',
-      soilL: '#1d2238',
-      soilR: '#161a2c',
-      roadTop: '#24293d',
-      roadBot: '#161926',
-      stripe: '#6b4ca3',
-      rail: '#3f4763',
-      glow: '#8b5cf6',
-      crack: '#0d101a',
+    {
+      name: 'proj_bullet_fire',
+      w: 36,
+      h: 92,
+      image: renderTracerNeedle(36, 92, [0.88, 0.14, 0.04], [1.0, 0.45, 0.06], [1.0, 0.96, 0.72], { seed: 103 }),
     },
-    3: {
-      skyTop: '#112233',
-      skyBot: '#1d374d',
-      soilL: '#1e3547',
-      soilR: '#162838',
-      roadTop: '#263847',
-      roadBot: '#16232e',
-      stripe: '#4f8db3',
-      rail: '#476880',
-      glow: '#38bdf8',
-      crack: '#0e1821',
+    {
+      name: 'proj_bullet_ice',
+      w: 36,
+      h: 92,
+      image: renderTracerNeedle(36, 92, [0.02, 0.48, 0.85], [0.22, 0.78, 0.99], [0.95, 0.99, 1.0], { seed: 107 }),
     },
-    4: {
-      skyTop: '#241114',
-      skyBot: '#3b1919',
-      soilL: '#2e1616',
-      soilR: '#200f11',
-      roadTop: '#262226',
-      roadBot: '#171418',
-      stripe: '#993b2e',
-      rail: '#4c2c2b',
-      glow: '#ef4444',
-      crack: '#120d10',
+    {
+      name: 'proj_bullet_electric',
+      w: 36,
+      h: 92,
+      image: renderTracerNeedle(36, 92, [0.52, 0.15, 0.88], [0.76, 0.48, 1.0], [0.98, 0.94, 1.0], { seed: 109 }),
     },
-  }[chapter];
-
-  const chapterProps =
-    chapter === 1
-      ? `
-      <!-- Ch1 Wasteland Highway: Rusted Car Wreck, Broken Barrier, Tire Skids & Canyon Rocks -->
-      <path d="M165,80 Q158,280 142,560 M372,110 Q384,330 398,620" fill="none" stroke="#12141a" stroke-width="10" opacity="0.32" stroke-linecap="round"/>
-      <!-- Left Rusted Pickup Wreck on Shoulder -->
-      <g transform="translate(28, 255) rotate(-14)">
-        <rect x="-18" y="-34" width="36" height="68" rx="7" fill="#5c3a28" stroke="#181210" stroke-width="3"/>
-        <rect x="-13" y="-16" width="26" height="20" rx="4" fill="#221c1d" stroke="#181210" stroke-width="2"/>
-        <rect x="-14" y="10" width="28" height="18" rx="3" fill="#462b1e"/>
-        <line x1="-10" y1="-28" x2="10" y2="-28" stroke="#8a6b38" stroke-width="3"/>
-      </g>
-      <!-- Right Concrete Jersey Barriers & Highway Sign -->
-      <g transform="translate(508, 200) rotate(8)">
-        <rect x="-18" y="-38" width="34" height="76" rx="5" fill="#4f4842" stroke="#161414" stroke-width="3"/>
-        <rect x="-14" y="-26" width="26" height="10" fill="#a16207" opacity="0.8"/>
-        <rect x="-14" y="14" width="26" height="10" fill="#a16207" opacity="0.8"/>
-      </g>
-      <!-- Scattered Wasteland Boulders & Sand Drifts -->
-      <polygon points="8,495 54,475 62,538 14,552" fill="#4a372a" stroke="#1a1412" stroke-width="2.5"/>
-      <polygon points="18,498 46,486 44,512" fill="#634a39" opacity="0.5"/>
-      <polygon points="484,520 534,502 536,568 486,574" fill="#3f2e24" stroke="#1a1412" stroke-width="2.5"/>
-      <!-- Asphalt Potholes & Debris -->
-      <ellipse cx="210" cy="390" rx="22" ry="10" fill="#14161c" opacity="0.55"/>
-      <ellipse cx="342" cy="545" rx="28" ry="12" fill="#14161c" opacity="0.5"/>
-      <!-- Warning Chevron near Wall Approach -->
-      <path d="M120,715 L155,715 M215,715 L325,715 M385,715 L420,715" stroke="#a16207" stroke-width="5" opacity="0.42" stroke-linecap="round"/>`
-      : chapter === 2
-        ? `
-      <!-- Ch2 Power Hub: High-Voltage Transformer Pylons, Conduit Trenches & Arcing Insulators -->
-      <g>
-        <rect x="6" y="110" width="52" height="118" rx="6" fill="#232a42" stroke="#0d101c" stroke-width="3"/>
-        <circle cx="32" cy="142" r="14" fill="#312e81" stroke="#0d101c" stroke-width="2.5"/>
-        <circle cx="32" cy="142" r="6" fill="#a855f7" opacity="0.75"/>
-        <circle cx="32" cy="192" r="14" fill="#312e81" stroke="#0d101c" stroke-width="2.5"/>
-        <circle cx="32" cy="192" r="6" fill="#38bdf8" opacity="0.7"/>
-        <rect x="482" y="110" width="52" height="118" rx="6" fill="#232a42" stroke="#0d101c" stroke-width="3"/>
-        <circle cx="508" cy="142" r="14" fill="#312e81" stroke="#0d101c" stroke-width="2.5"/>
-        <circle cx="508" cy="142" r="6" fill="#a855f7" opacity="0.75"/>
-        <circle cx="508" cy="192" r="14" fill="#312e81" stroke="#0d101c" stroke-width="2.5"/>
-        <circle cx="508" cy="192" r="6" fill="#38bdf8" opacity="0.7"/>
-      </g>
-      <!-- Insulated Heavy Power Cables sweeping into Road Deck -->
-      <path d="M0,330 C32,334 52,360 66,400 M0,352 C28,358 46,384 58,424" fill="none" stroke="#4c1d95" stroke-width="7" opacity="0.7"/>
-      <path d="M540,330 C508,334 488,360 474,400 M540,352 C512,358 494,384 482,424" fill="none" stroke="#4c1d95" stroke-width="7" opacity="0.7"/>
-      <!-- Recessed Floor Power Grates -->
-      <rect x="196" y="275" width="148" height="36" rx="4" fill="#121626" stroke="#312e81" stroke-width="2" opacity="0.7"/>
-      <path d="M210,275 L210,311 M240,275 L240,311 M270,275 L270,311 M300,275 L300,311 M330,275 L330,311" stroke="#38bdf8" stroke-width="1.5" opacity="0.3"/>
-      <rect x="172" y="535" width="196" height="42" rx="4" fill="#121626" stroke="#312e81" stroke-width="2" opacity="0.7"/>
-      <path d="M196,535 L196,577 M233,535 L233,577 M270,535 L270,577 M307,535 L307,577 M344,535 L344,577" stroke="#a855f7" stroke-width="1.5" opacity="0.32"/>
-      <!-- Lower Capacitor Banks -->
-      <rect x="8" y="510" width="42" height="104" rx="6" fill="#1e243a" stroke="#0c101c" stroke-width="3"/>
-      <rect x="490" y="510" width="42" height="104" rx="6" fill="#1e243a" stroke="#0c101c" stroke-width="3"/>
-      <line x1="16" y1="534" x2="42" y2="534" stroke="#7c3aed" stroke-width="4" opacity="0.6"/>
-      <line x1="498" y1="534" x2="524" y2="534" stroke="#7c3aed" stroke-width="4" opacity="0.6"/>`
-        : chapter === 3
-          ? `
-      <!-- Ch3 Cryo Vault: Liquid-Nitrogen Conduits, Glacial Spires, Frost Crevasses -->
-      <rect x="8" y="30" width="26" height="720" rx="10" fill="#2c4e66" stroke="#0e1c28" stroke-width="3"/>
-      <rect x="14" y="30" width="6" height="720" rx="3" fill="#7dd3fc" opacity="0.22"/>
-      <rect x="506" y="30" width="26" height="720" rx="10" fill="#2c4e66" stroke="#0e1c28" stroke-width="3"/>
-      <rect x="512" y="30" width="6" height="720" rx="3" fill="#7dd3fc" opacity="0.22"/>
-      <!-- Pipe Flange Clamps -->
-      ${[120, 260, 410, 560, 690]
-        .map(
-          (y) =>
-            `<rect x="4" y="${y}" width="34" height="14" rx="3" fill="#1e3547" stroke="#0c1722" stroke-width="2"/>
-             <rect x="502" y="${y}" width="34" height="14" rx="3" fill="#1e3547" stroke="#0c1722" stroke-width="2"/>`,
-        )
-        .join('')}
-      <!-- Frosted Ice Crystal Clusters encroaching on Shoulder -->
-      <polygon points="32,165 76,142 64,218 28,210" fill="#38bdf8" opacity="0.24" stroke="#7dd3fc" stroke-width="1.5"/>
-      <polygon points="508,295 462,272 478,354 514,340" fill="#38bdf8" opacity="0.24" stroke="#7dd3fc" stroke-width="1.5"/>
-      <polygon points="24,480 72,464 56,544 18,530" fill="#7dd3fc" opacity="0.2" stroke="#bae6fd" stroke-width="1.5"/>
-      <polygon points="512,560 472,542 486,612 518,602" fill="#7dd3fc" opacity="0.2"/>
-      <!-- Subtle Frozen Ice Cracks across Highway -->
-      <path d="M168,210 L214,244 L242,232 M368,420 L318,456 L336,488 M194,610 L248,632 L236,668" fill="none" stroke="#7dd3fc" stroke-width="2" opacity="0.24" stroke-linecap="round"/>`
-          : `
-      <!-- Ch4 Meltdown Lab: Glowing Magma Cooling Trenches, Containment Bulkheads & Hex Grates -->
-      <polygon points="0,0 64,0 36,770 0,770" fill="#7f1d1d" opacity="0.65"/>
-      <polygon points="540,0 476,0 504,770 540,770" fill="#7f1d1d" opacity="0.65"/>
-      <path d="M24,0 L10,770 M516,0 L530,770" stroke="#f97316" stroke-width="10" opacity="0.58"/>
-      <path d="M24,0 L10,770 M516,0 L530,770" stroke="#fef08a" stroke-width="3" opacity="0.55"/>
-      <!-- Structural Steel Bridges spanning the Lava Channels -->
-      ${[140, 320, 500, 660]
-        .map(
-          (y) =>
-            `<rect x="0" y="${y}" width="64" height="22" rx="3" fill="#272025" stroke="#110c0f" stroke-width="2.5"/>
-             <rect x="476" y="${y}" width="64" height="22" rx="3" fill="#272025" stroke="#110c0f" stroke-width="2.5"/>
-             <rect x="8" y="${y + 7}" width="44" height="6" fill="#dc2626" opacity="0.45"/>
-             <rect x="488" y="${y + 7}" width="44" height="6" fill="#dc2626" opacity="0.45"/>`,
-        )
-        .join('')}
-      <!-- Central Containment Reactor Ventilation Grates -->
-      <polygon points="222,196 318,196 330,248 210,248" fill="#181216" stroke="#7f1d1d" stroke-width="2" opacity="0.72"/>
-      <polygon points="196,460 344,460 358,520 182,520" fill="#181216" stroke="#7f1d1d" stroke-width="2" opacity="0.72"/>
-      <line x1="214" y1="490" x2="326" y2="490" stroke="#f97316" stroke-width="3" opacity="0.28"/>`;
-
-  return svgWrap(
-    540,
-    960,
-    `<defs>
-       <linearGradient id="bgSky" x1="0" y1="0" x2="0" y2="1">
-         <stop offset="0%" stop-color="${palettes.skyTop}"/><stop offset="100%" stop-color="${palettes.skyBot}"/>
-       </linearGradient>
-       <linearGradient id="bgRoad" x1="0" y1="0" x2="0" y2="1">
-         <stop offset="0%" stop-color="${palettes.roadTop}"/><stop offset="100%" stop-color="${palettes.roadBot}"/>
-       </linearGradient>
-       <radialGradient id="bgGlow" cx="50%" cy="6%" r="55%">
-         <stop offset="0%" stop-color="${palettes.glow}" stop-opacity="0.24"/>
-         <stop offset="100%" stop-color="${palettes.glow}" stop-opacity="0"/>
-       </radialGradient>
-       <linearGradient id="bgVig" x1="0" y1="0" x2="1" y2="0">
-         <stop offset="0%" stop-color="#05070c" stop-opacity="0.48"/>
-         <stop offset="16%" stop-color="#05070c" stop-opacity="0"/>
-         <stop offset="84%" stop-color="#05070c" stop-opacity="0"/>
-         <stop offset="100%" stop-color="#05070c" stop-opacity="0.48"/>
-       </linearGradient>
-     </defs>
-     <!-- Base Terrain -->
-     <rect x="0" y="0" width="540" height="960" fill="url(#bgSky)"/>
-     <polygon points="0,0 118,0 52,780 0,780" fill="${palettes.soilL}"/>
-     <polygon points="540,0 422,0 488,780 540,780" fill="${palettes.soilR}"/>
-     <!-- Converging Perspective Combat Highway / Corridor -->
-     <polygon points="104,0 436,0 502,780 38,780" fill="url(#bgRoad)"/>
-     <!-- Subtle Horizon Atmosphere Glow -->
-     <rect x="0" y="0" width="540" height="420" fill="url(#bgGlow)"/>
-     <!-- Perspective Lane Dividers -->
-     <line x1="270" y1="12" x2="270" y2="768" stroke="${palettes.stripe}" stroke-width="5" stroke-dasharray="30 28" opacity="0.48"/>
-     <line x1="186" y1="0" x2="152" y2="770" stroke="${palettes.stripe}" stroke-width="2.5" opacity="0.26"/>
-     <line x1="354" y1="0" x2="388" y2="770" stroke="${palettes.stripe}" stroke-width="2.5" opacity="0.26"/>
-     <!-- Horizontal Depth Cross-Joints (strong depth perspective cue) -->
-     ${[70, 155, 255, 370, 500, 645]
-       .map((y) => {
-         const t = y / 780;
-         const xl = 104 - 66 * t;
-         const xr = 436 + 66 * t;
-         return `<line x1="${xl.toFixed(1)}" y1="${y}" x2="${xr.toFixed(1)}" y2="${y}" stroke="${palettes.crack}" stroke-width="2" opacity="0.5"/>`;
-       })
-       .join('')}
-     <!-- Guardrails on Road Shoulders -->
-     <line x1="104" y1="0" x2="38" y2="780" stroke="${palettes.rail}" stroke-width="10"/>
-     <line x1="436" y1="0" x2="502" y2="780" stroke="${palettes.rail}" stroke-width="10"/>
-     <line x1="104" y1="0" x2="38" y2="780" stroke="${palettes.stripe}" stroke-width="2.5" stroke-dasharray="16 24" opacity="0.5"/>
-     <line x1="436" y1="0" x2="502" y2="780" stroke="${palettes.stripe}" stroke-width="2.5" stroke-dasharray="16 24" opacity="0.5"/>
-     <!-- Subtle Asphalt Cracks -->
-     <path d="M180,190 L204,218 L194,244 M350,320 L328,352 L344,380 M220,510 L248,534 L236,566 M370,610 L348,642" fill="none" stroke="${palettes.crack}" stroke-width="2.5" stroke-linecap="round" opacity="0.65"/>
-     ${chapterProps}
-     <!-- Bottom Fortress Deck (y = 770..960) -->
-     <rect x="0" y="770" width="540" height="190" fill="#131823"/>
-     <path d="M0,840 L540,840 M0,900 L540,900 M135,770 L135,960 M270,770 L270,960 M405,770 L405,960" stroke="#1e293b" stroke-width="2" opacity="0.7"/>
-     <!-- Side Vignette to Focus Center Combat -->
-     <rect x="0" y="0" width="540" height="960" fill="url(#bgVig)"/>`,
+    {
+      name: 'proj_bullet_gatling',
+      w: 32,
+      h: 92,
+      image: renderTracerNeedle(32, 92, [0.85, 0.46, 0.03], [1.0, 0.82, 0.1], [1.0, 1.0, 0.94], { seed: 113 }),
+    },
+    {
+      name: 'proj_bullet_pulse',
+      w: 38,
+      h: 94,
+      image: renderTracerNeedle(38, 94, [0.02, 0.52, 0.86], [0.16, 0.86, 0.96], [0.96, 1.0, 1.0], { pulseRing: true, seed: 127 }),
+    },
+    {
+      name: 'proj_bullet_frostfire',
+      w: 44,
+      h: 94,
+      image: renderTracerNeedle(44, 94, [0.2, 0.7, 1.0], [1.0, 0.5, 0.1], [1.0, 1.0, 1.0], { dualHelix: true, seed: 131 }),
+    },
+    {
+      name: 'proj_bullet_split',
+      w: 24,
+      h: 58,
+      image: renderTracerNeedle(24, 58, [0.92, 0.34, 0.04], [0.99, 0.74, 0.16], [1.0, 1.0, 0.94], { seed: 137 }),
+    },
   );
+
+  // 2. High-speed luminous wind blade, glowing thermobaric warhead, razor dry-ice lance
+  list.push(
+    { name: 'proj_wind_blade', w: 104, h: 56, image: renderWindBlade(104, 56, 211) },
+    { name: 'proj_thermobaric', w: 64, h: 96, image: renderThermobaricWarhead(64, 96, 223) },
+    { name: 'proj_dry_ice', w: 60, h: 96, image: renderDryIceLance(60, 96, 227) },
+  );
+
+  // 3. Drone bombs & enemy projectiles (volumetric shaded + glowing)
+  list.push(
+    { name: 'proj_drone_bomb', w: 48, h: 64, image: renderOrdnanceBomb(48, 64, [0.42, 0.48, 0.56], [0.98, 0.8, 0.12], [1.0, 0.72, 0.14]) },
+    { name: 'proj_napalm_bomb', w: 48, h: 64, image: renderOrdnanceBomb(48, 64, [0.76, 0.16, 0.12], [1.0, 0.92, 0.42], [1.0, 0.46, 0.08]) },
+    { name: 'proj_cryo_bomb', w: 48, h: 64, image: renderOrdnanceBomb(48, 64, [0.08, 0.52, 0.82], [0.88, 0.97, 1.0], [0.24, 0.78, 1.0]) },
+    { name: 'proj_enemy_spit', w: 48, h: 48, image: renderEnemySpit(48, 251) },
+    { name: 'proj_enemy_volt', w: 56, h: 56, image: renderEnemyVolt(56, 257) },
+  );
+
+  // 4. 3 Real Midpoint-Displacement Fractal Branching Electric Arcs (256 × 72)
+  list.push(
+    { name: 'arc_0', w: 256, h: 72, image: renderFractalArc(256, 72, 307), anchor: { x: 0, y: 0.5 } },
+    { name: 'arc_1', w: 256, h: 72, image: renderFractalArc(256, 72, 419), anchor: { x: 0, y: 0.5 } },
+    { name: 'arc_2', w: 256, h: 72, image: renderFractalArc(256, 72, 541), anchor: { x: 0, y: 0.5 } },
+  );
+
+  // 5. 3 Fluid Vortex Tornadoes (multi-arm log-spiral + domain-warped FBM + white-hot eye + particles)
+  list.push(
+    {
+      name: 'haz_cyclone',
+      w: 160,
+      h: 160,
+      image: renderFluidVortex(160, 601, {
+        smoke: [0.02, 0.16, 0.14],
+        outer: [0.04, 0.52, 0.42],
+        mid: [0.08, 0.84, 0.62],
+        bright: [0.52, 0.98, 0.84],
+        core: [0.96, 1.0, 0.98],
+        particle: [0.22, 0.95, 0.72],
+        arms: 3,
+        twist: 3.6,
+      }),
+    },
+    {
+      name: 'haz_fire_tornado',
+      w: 160,
+      h: 160,
+      image: renderFluidVortex(160, 617, {
+        smoke: [0.22, 0.025, 0.01],
+        outer: [0.86, 0.12, 0.01],
+        mid: [1.0, 0.34, 0.03],
+        bright: [1.0, 0.72, 0.14],
+        core: [1.0, 0.98, 0.86],
+        particle: [1.0, 0.54, 0.08],
+        arms: 3,
+        twist: 3.9,
+      }),
+    },
+    {
+      name: 'haz_blizzard_vortex',
+      w: 160,
+      h: 160,
+      image: renderFluidVortex(160, 631, {
+        smoke: [0.03, 0.12, 0.24],
+        outer: [0.04, 0.42, 0.78],
+        mid: [0.2, 0.74, 0.98],
+        bright: [0.74, 0.94, 1.0],
+        core: [0.97, 0.99, 1.0],
+        particle: [0.68, 0.92, 1.0],
+        arms: 4,
+        twist: 3.4,
+        iceSparkle: true,
+      }),
+    },
+  );
+
+  // 6. Ground Fire Sea, Scorched Molten Tracks, Cryo Mist, Fractal Ball Lightning
+  list.push(
+    { name: 'haz_fire_zone', w: 160, h: 160, image: renderFireZone(160, 701) },
+    { name: 'haz_scorched_trail', w: 144, h: 144, image: renderScorchedTrail(144, 719) },
+    { name: 'haz_cryo_mist', w: 160, h: 160, image: renderCryoMist(160, 733) },
+    { name: 'haz_ball_lightning', w: 128, h: 128, image: renderBallLightning(128, 751) },
+  );
+
+  // 7. Volumetric Energy Beams
+  list.push(
+    { name: 'beam_segment', w: 64, h: 128, image: renderEnergyBeam(64, 128, false, 811) },
+    { name: 'beam_orbital', w: 96, h: 128, image: renderEnergyBeam(96, 128, true, 823) },
+    { name: 'beam_cap', w: 96, h: 96, image: renderBeamCap(96, 829) },
+  );
+
+  // 8. Volumetric Status Overlays (Translucent Ice Cage, Flames, Fractal Shock, Fresnel Hex Shield)
+  list.push(
+    { name: 'fx_ice_shell', w: 128, h: 128, image: renderIceShell(128, 907) },
+    { name: 'fx_burn', w: 96, h: 96, image: renderBurnOverlay(96, 919) },
+    { name: 'fx_shock', w: 112, h: 112, image: renderShockOverlay(112, 929) },
+    { name: 'fx_boss_shield', w: 192, h: 192, image: renderBossShield(192) },
+  );
+
+  // 9. Silky Gaussian Soft Glow, Ground Shadow, Tactical Focus Reticle
+  list.push(
+    { name: 'fx_glow_soft', w: 128, h: 128, image: renderSoftGlow(128) },
+    { name: 'shadow_ellipse', w: 96, h: 48, image: renderShadowEllipse(96, 48) },
+    {
+      name: 'focus_reticle',
+      w: 112,
+      h: 112,
+      svg: svgWrap(
+        112,
+        112,
+        `<g transform="translate(56, 56)">
+           <circle cx="0" cy="0" r="34" fill="none" stroke="#ef4444" stroke-width="4" stroke-dasharray="14 8"/>
+           <circle cx="0" cy="0" r="20" fill="none" stroke="#fef08a" stroke-width="2.5" opacity="0.9"/>
+           <path d="M-48,0 L-26,0 M26,0 L48,0 M0,-48 L0,-26 M0,26 L0,48" stroke="#ef4444" stroke-width="5" stroke-linecap="round"/>
+           <circle cx="0" cy="0" r="5" fill="#fef08a"/>
+         </g>`,
+      ),
+    },
+  );
+
+  // 10. Volumetric Shockwave Ring & High-Energy Turbulent Fireball Explosion
+  list.push(
+    { name: 'fx_ring_shockwave', w: 192, h: 192, image: renderShockwaveRing(192, 953) },
+    { name: 'fx_explosion_glow', w: 160, h: 160, image: renderExplosionFireball(160, 967) },
+  );
+
+  // 11. NEW 2.5D Battlefield Detail Decals & Spent Brass Shell Casing
+  list.push(
+    { name: 'fx_decal_scorch', w: 144, h: 144, image: renderDecalScorch(144, 1009) },
+    { name: 'fx_decal_frost', w: 144, h: 144, image: renderDecalFrost(144, 1019) },
+    { name: 'fx_shell_casing', w: 24, h: 12, image: renderShellCasing(24, 12) },
+  );
+
+  // 12. Volumetric Particles + pixel_white
+  list.push(...renderParticlesAndBasics());
+
+  return list;
 }
 
 // ============================================================================
 // Shelf Bin Packer (2048 × 2048)
 // ============================================================================
 
-function packSpecs(specs: readonly SpriteSpec[], atlasSize: number, pad: number): PackedRect[] {
+function packSpecs(specs: readonly AtlasEntrySpec[], atlasSize: number, pad: number): PackedRect[] {
   const sorted = [...specs].sort((a, b) => b.h - a.h || b.w - a.w);
   const packed: PackedRect[] = [];
   let cursorX = pad;
@@ -2084,6 +3101,12 @@ function packSpecs(specs: readonly SpriteSpec[], atlasSize: number, pad: number)
   return packed;
 }
 
+function sliceGrid(sheet: RgbaImage, cols: number, rows: number, col: number, row: number): RgbaImage {
+  const cw = Math.floor(sheet.w / cols);
+  const ch = Math.floor(sheet.h / rows);
+  return cropSubImage(sheet, col * cw, row * ch, cw, ch);
+}
+
 // ============================================================================
 // Main Build Pipeline
 // ============================================================================
@@ -2091,69 +3114,273 @@ function packSpecs(specs: readonly SpriteSpec[], atlasSize: number, pad: number)
 async function main() {
   const startMs = Date.now();
   await mkdir(OUT_DIR, { recursive: true });
+  await mkdir(PORTRAITS_DIR, { recursive: true });
 
-  const specs: SpriteSpec[] = [];
+  console.log('1. Converting 4 chapter backgrounds + hero banner to WebP...');
+  const bgJobs: Array<() => Promise<void>> = [
+    () =>
+      scaleJpgToWebp(
+        path.join(SRC_DIR, 'hero-banner.jpg'),
+        path.join(OUT_DIR, 'hero-banner.webp'),
+        860,
+        484,
+        82,
+      ),
+    ...([1, 2, 3, 4] as const).map(
+      (ch) => () =>
+        scaleJpgToWebp(
+          path.join(SRC_DIR, `bg-ch${ch}.jpg`),
+          path.join(OUT_DIR, `bg-ch${ch}.webp`),
+          540,
+          960,
+          82,
+        ),
+    ),
+  ];
+  await runPool(bgJobs, 5, (fn) => fn());
 
-  // 10 Monsters × 4 frames
-  for (let f = 0; f < 4; f++) {
-    specs.push(
-      makeWalkerFrame(f),
-      makeRunnerFrame(f),
-      makeRiotShieldFrame(f),
-      makeSpitterFrame(f),
-      makeBomberFrame(f),
-      makeBatMutantFrame(f),
-      makeFrostBruteFrame(f),
-      makePyroHulkFrame(f),
-      makeVoltStalkerFrame(f),
-      makeNecroSummonerFrame(f),
-    );
+  console.log('2. Decoding hand-drawn sprite sheets via ffmpeg...');
+  const [
+    zombies1Sheet,
+    zombies2Sheet,
+    bossesSheet,
+    heroesSheet,
+    coresSheet,
+    vehiclesSheet,
+    wallSheet,
+  ] = await Promise.all([
+    decodeImageViaFfmpeg(path.join(SRC_DIR, 'sheet-zombies-1.jpg')),
+    decodeImageViaFfmpeg(path.join(SRC_DIR, 'sheet-zombies-2.jpg')),
+    decodeImageViaFfmpeg(path.join(SRC_DIR, 'sheet-bosses.jpg')),
+    decodeImageViaFfmpeg(path.join(SRC_DIR, 'sheet-heroes.jpg')),
+    decodeImageViaFfmpeg(path.join(SRC_DIR, 'sheet-cores.jpg')),
+    decodeImageViaFfmpeg(path.join(SRC_DIR, 'sheet-vehicles.jpg')),
+    decodeImageViaFfmpeg(path.join(SRC_DIR, 'wall-bastion.jpg')),
+  ]);
+
+  const specs: AtlasEntrySpec[] = [];
+
+  console.log('3. Running white-bg flood-fill cutout & generating 4-frame animations...');
+  // Sheet 1: 3×2 Zombies
+  const z1Layout: Array<{
+    name: string;
+    col: number;
+    row: number;
+    w: number;
+    h: number;
+    arch: AnimArchetype;
+    enclosed?: boolean;
+  }> = [
+    { name: 'walker', col: 0, row: 0, w: 104, h: 104, arch: 'walker' },
+    { name: 'runner', col: 1, row: 0, w: 108, h: 100, arch: 'runner' },
+    { name: 'riot_shield', col: 2, row: 0, w: 116, h: 116, arch: 'heavy' },
+    { name: 'spitter', col: 0, row: 1, w: 104, h: 104, arch: 'walker' },
+    { name: 'bomber', col: 1, row: 1, w: 108, h: 108, arch: 'bomber' },
+    { name: 'bat_mutant', col: 2, row: 1, w: 120, h: 96, arch: 'flyer' },
+  ];
+  for (const item of z1Layout) {
+    const cutout = floodFillCutoutWhiteBg(sliceGrid(zombies1Sheet, 3, 2, item.col, item.row), {
+      removeEnclosedPureWhite: item.enclosed,
+    });
+    specs.push(...generate4AnimFrames(item.name, cutout, item.w, item.h, item.arch));
   }
 
-  // 4 Bosses × 4 frames + 2 Lava Orbs
-  for (let f = 0; f < 4; f++) {
-    specs.push(
-      makeBossBulldozerFrame(f),
-      makeBossVoltQueenFrame(f),
-      makeBossCryoTitanFrame(f),
-      makeBossMeltdownFrame(f),
-    );
+  // Sheet 2: 2×2 Elites
+  const z2Layout: Array<{
+    name: string;
+    col: number;
+    row: number;
+    w: number;
+    h: number;
+    arch: AnimArchetype;
+    enclosed?: boolean;
+  }> = [
+    { name: 'frost_brute', col: 0, row: 0, w: 132, h: 132, arch: 'heavy' },
+    { name: 'pyro_hulk', col: 1, row: 0, w: 132, h: 132, arch: 'bomber' },
+    { name: 'volt_stalker', col: 0, row: 1, w: 116, h: 116, arch: 'walker' },
+    { name: 'necro_summoner', col: 1, row: 1, w: 120, h: 120, arch: 'walker', enclosed: true },
+  ];
+  for (const item of z2Layout) {
+    const cutout = floodFillCutoutWhiteBg(sliceGrid(zombies2Sheet, 2, 2, item.col, item.row), {
+      removeEnclosedPureWhite: item.enclosed,
+    });
+    specs.push(...generate4AnimFrames(item.name, cutout, item.w, item.h, item.arch));
   }
-  specs.push(makeLavaOrbFrame(0), makeLavaOrbFrame(1));
 
-  // Turret base + 4 gun skins + 2 muzzle flashes
+  // Sheet 3: 2×2 Bosses
+  const bossLayout: Array<{
+    name: string;
+    col: number;
+    row: number;
+    w: number;
+    h: number;
+    arch: AnimArchetype;
+    enclosed?: boolean;
+  }> = [
+    { name: 'boss_bulldozer', col: 0, row: 0, w: 192, h: 192, arch: 'boss_heavy', enclosed: true },
+    { name: 'boss_volt_queen', col: 1, row: 0, w: 200, h: 184, arch: 'boss_flyer', enclosed: true },
+    { name: 'boss_cryo_titan', col: 0, row: 1, w: 192, h: 192, arch: 'boss_heavy' },
+    { name: 'boss_meltdown', col: 1, row: 1, w: 192, h: 192, arch: 'boss_melt' },
+  ];
+  for (const item of bossLayout) {
+    const cutout = floodFillCutoutWhiteBg(sliceGrid(bossesSheet, 2, 2, item.col, item.row), {
+      removeEnclosedPureWhite: item.enclosed,
+    });
+    specs.push(...generate4AnimFrames(item.name, cutout, item.w, item.h, item.arch));
+  }
+
+  // Sheet 4: 2×2 Heroes (+ L2 180×180 WebP portraits)
+  const heroLayout: Array<{ name: string; col: number; row: number; enclosed?: boolean }> = [
+    { name: 'hero_standard_rifle', col: 0, row: 0 },
+    { name: 'hero_twin_gatling', col: 1, row: 0, enclosed: true },
+    { name: 'hero_pulse_carbine', col: 0, row: 1 },
+    { name: 'hero_frostfire_twin', col: 1, row: 1 },
+  ];
+  const portraitTasks: Array<{ id: string; img: RgbaImage }> = [];
+  for (const item of heroLayout) {
+    const cutout = floodFillCutoutWhiteBg(sliceGrid(heroesSheet, 2, 2, item.col, item.row), {
+      removeEnclosedPureWhite: item.enclosed,
+    });
+    const atlasImg = renderWarpedSprite(cutout, 180, 180, { fitScale: 0.92, pivotY: 0.5 });
+    specs.push({ name: item.name, w: 180, h: 180, image: atlasImg, anchor: { x: 0.5, y: 0.56 } });
+    portraitTasks.push({ id: item.name, img: atlasImg });
+  }
+
+  // Sheet 5: 2×2 Core Companion Pets (+ L2 180×180 WebP portraits)
+  const coreLayout: Array<{ name: string; col: number; row: number; enclosed?: boolean }> = [
+    { name: 'core_thermo', col: 0, row: 0 },
+    { name: 'core_cryo', col: 1, row: 0, enclosed: true },
+    { name: 'core_emp', col: 0, row: 1, enclosed: true },
+    { name: 'core_bastion', col: 1, row: 1 },
+  ];
+  for (const item of coreLayout) {
+    const cutout = floodFillCutoutWhiteBg(sliceGrid(coresSheet, 2, 2, item.col, item.row), {
+      removeEnclosedPureWhite: item.enclosed,
+    });
+    const atlasImg = renderWarpedSprite(cutout, 132, 132, { fitScale: 0.92, pivotY: 0.5 });
+    const portraitImg = renderWarpedSprite(cutout, 180, 180, { fitScale: 0.9, pivotY: 0.5 });
+    specs.push({ name: item.name, w: 132, h: 132, image: atlasImg });
+    portraitTasks.push({ id: item.name, img: portraitImg });
+  }
+
+  console.log('4. Exporting 8 L2 portraits (180×180 transparent WebP)...');
+  await runPool(portraitTasks, 4, async (p) => {
+    await encodeWebpFromRgba(p.img, path.join(PORTRAITS_DIR, `${p.id}.webp`), 84, 95);
+  });
+
+  // Sheet 6: 2×2 Vehicles + Lava Orb
+  const carCut = floodFillCutoutWhiteBg(sliceGrid(vehiclesSheet, 2, 2, 0, 0));
+  const tankCut = floodFillCutoutWhiteBg(sliceGrid(vehiclesSheet, 2, 2, 1, 0));
+  const droneCut = floodFillCutoutWhiteBg(sliceGrid(vehiclesSheet, 2, 2, 0, 1));
+  const lavaCut = floodFillCutoutWhiteBg(sliceGrid(vehiclesSheet, 2, 2, 1, 1));
+
   specs.push(
-    makeTurretBase(),
-    makeGunSkin('standard_rifle'),
-    makeGunSkin('twin_gatling'),
-    makeGunSkin('pulse_carbine'),
-    makeGunSkin('frostfire_twin'),
-    makeMuzzleFlash(0),
-    makeMuzzleFlash(1),
+    {
+      name: 'veh_armored_car',
+      w: 120,
+      h: 160,
+      image: renderWarpedSprite(carCut, 120, 160, { fitScale: 0.94, pivotY: 0.5 }),
+    },
+    {
+      name: 'veh_doomsday_tank',
+      w: 144,
+      h: 168,
+      image: renderWarpedSprite(tankCut, 144, 168, { fitScale: 0.94, pivotY: 0.5 }),
+    },
+    {
+      name: 'veh_drone_0',
+      w: 112,
+      h: 96,
+      image: renderWarpedSprite(droneCut, 112, 96, {
+        fitScale: 0.92,
+        pivotY: 0.5,
+        tiltDeg: -1.2,
+        droneRotorPhase: 0,
+      }),
+    },
+    {
+      name: 'veh_drone_1',
+      w: 112,
+      h: 96,
+      image: renderWarpedSprite(droneCut, 112, 96, {
+        fitScale: 0.92,
+        pivotY: 0.5,
+        tiltDeg: 1.2,
+        droneRotorPhase: Math.PI / 4,
+      }),
+    },
+    {
+      name: 'lava_orb_0',
+      w: 96,
+      h: 96,
+      image: renderWarpedSprite(lavaCut, 96, 96, {
+        fitScale: 0.9,
+        pivotY: 0.5,
+        scaleX: 0.97,
+        scaleY: 0.97,
+        warmPulse: 0.15,
+      }),
+    },
+    {
+      name: 'lava_orb_1',
+      w: 96,
+      h: 96,
+      image: renderWarpedSprite(lavaCut, 96, 96, {
+        fitScale: 0.9,
+        pivotY: 0.5,
+        tiltDeg: 6,
+        scaleX: 1.04,
+        scaleY: 1.04,
+        warmPulse: 0.95,
+      }),
+    },
   );
 
-  // Wall 3 states
-  specs.push(makeWallState('ok'), makeWallState('damaged'), makeWallState('critical'));
+  // Wall 3 states from hand-drawn wall-bastion.jpg (540 × 118)
+  console.log('5. Building 3-state Bastion Wall (540×118) + light-painted VFX...');
+  const wallCut = floodFillCutoutWhiteBg(wallSheet, { keepFullWidth: true, pad: 0 });
+  const wallOk = resizeExactStretch(wallCut, 540, 118);
+  const [dmgOverlayPng, critOverlayPng] = await Promise.all([
+    renderSvgToPng(makeWallDamageOverlaySvg('damaged'), 540, 118),
+    renderSvgToPng(makeWallDamageOverlaySvg('critical'), 540, 118),
+  ]);
+  const wallDamaged = compositeOverlayMasked(wallOk, decodePngRgba(dmgOverlayPng));
+  const wallCritical = compositeOverlayMasked(wallOk, decodePngRgba(critOverlayPng));
 
-  // Projectiles + 3 electric arcs
-  specs.push(...makeProjectiles());
+  specs.push(
+    { name: 'wall_ok', w: 540, h: 118, image: wallOk },
+    { name: 'wall_damaged', w: 540, h: 118, image: wallDamaged },
+    { name: 'wall_critical', w: 540, h: 118, image: wallCritical },
+  );
 
-  // Hazards, vehicles, beams, drones, overlays, particles
-  specs.push(...makeHazardsAndFx());
+  // Compatibility stubs + Muzzle Flashes + VFX/Projectiles/Hazards
+  specs.push(
+    ...makeCompatTurretStubs(),
+    makeMuzzleFlash(0),
+    makeMuzzleFlash(1),
+    ...makeProjectilesAndVfx(),
+  );
 
+  // Pack all frames into 2048×2048
   const packed = packSpecs(specs, ATLAS_SIZE, PACK_PADDING);
 
-  // Render all sprites in parallel via rsvg-convert
-  console.log(`Rendering ${packed.length} vector sprites into ${ATLAS_SIZE}x${ATLAS_SIZE} atlas...`);
-  const decodedList = await runPool(packed, 10, async (rect) => {
-    const pngBuf = await renderSvgToPng(rect.spec.svg, rect.w, rect.h);
-    return { rect, img: decodePngRgba(pngBuf) };
+  // Render SVG-based VFX sprites in parallel
+  const svgEntries = packed.filter((p) => p.spec.svg !== undefined);
+  const renderedSvgMap = new Map<string, RgbaImage>();
+  await runPool(svgEntries, 10, async (rect) => {
+    const pngBuf = await renderSvgToPng(rect.spec.svg!, rect.w, rect.h);
+    renderedSvgMap.set(rect.spec.name, decodePngRgba(pngBuf));
   });
 
   // Composite onto 2048×2048 RGBA buffer
+  console.log(`6. Compositing ${packed.length} frames into ${ATLAS_SIZE}×${ATLAS_SIZE} atlas...`);
   const atlasRgba = new Uint8Array(ATLAS_SIZE * ATLAS_SIZE * 4);
   let usedArea = 0;
-  for (const { rect, img } of decodedList) {
+  for (const rect of packed) {
+    const img = rect.spec.image ?? renderedSvgMap.get(rect.spec.name);
+    if (!img) {
+      throw new Error(`Missing raster image for frame "${rect.spec.name}"`);
+    }
     usedArea += rect.w * rect.h;
     for (let y = 0; y < img.h; y++) {
       const srcOff = y * img.w * 4;
@@ -2164,7 +3391,7 @@ async function main() {
 
   const atlasPng = encodePngRgba(ATLAS_SIZE, ATLAS_SIZE, atlasRgba);
   const atlasWebpPath = path.join(OUT_DIR, 'battle-atlas.webp');
-  await encodeWebpFromPngBuffer(atlasPng, atlasWebpPath, 86, 94);
+  await encodeWebpFromPngBuffer(atlasPng, atlasWebpPath, 84, 95);
 
   // Build PixiJS v8 Spritesheet JSON
   const frames: Record<
@@ -2220,7 +3447,7 @@ async function main() {
     animations,
     meta: {
       app: 'deadfire-build-atlas',
-      version: '1.0.0',
+      version: '2.0.0',
       image: 'battle-atlas.webp',
       format: 'RGBA8888',
       size: { w: ATLAS_SIZE, h: ATLAS_SIZE },
@@ -2230,14 +3457,6 @@ async function main() {
   const atlasJsonPath = path.join(OUT_DIR, 'battle-atlas.json');
   await writeFile(atlasJsonPath, JSON.stringify(atlasJson, null, 2), 'utf8');
 
-  // Render 4 Chapter Backgrounds (540×960 WebP)
-  const chapters: readonly (1 | 2 | 3 | 4)[] = [1, 2, 3, 4];
-  await runPool(chapters, 4, async (ch) => {
-    const svg = makeChapterBackgroundSvg(ch);
-    const pngBuf = await renderSvgToPng(svg, 540, 960);
-    await encodeWebpFromPngBuffer(pngBuf, path.join(OUT_DIR, `bg-ch${ch}.webp`), 82, 90);
-  });
-
   // Verify Sizes & Budget
   const files = [
     'battle-atlas.webp',
@@ -2246,6 +3465,7 @@ async function main() {
     'bg-ch2.webp',
     'bg-ch3.webp',
     'bg-ch4.webp',
+    'hero-banner.webp',
   ];
   const sizes: Record<string, number> = {};
   for (const f of files) {
@@ -2257,13 +3477,18 @@ async function main() {
     sizes['battle-atlas.webp']! + sizes['battle-atlas.json']! + sizes['bg-ch1.webp']!;
   const occupancyPct = ((usedArea / (ATLAS_SIZE * ATLAS_SIZE)) * 100).toFixed(1);
 
-  console.log('\n=== Deadfire Atlas Build Summary ===');
+  console.log('\n=== Deadfire Hand-Drawn Atlas Build Summary ===');
   console.log(`Frames packed: ${packed.length} (${occupancyPct}% area of ${ATLAS_SIZE}x${ATLAS_SIZE})`);
   for (const f of files) {
-    console.log(`  ${f.padEnd(20)} ${(sizes[f]! / 1024).toFixed(1).padStart(7)} KB (${sizes[f]} B)`);
+    console.log(`  ${f.padEnd(24)} ${(sizes[f]! / 1024).toFixed(1).padStart(7)} KB (${sizes[f]} B)`);
+  }
+  console.log('  Portraits (L2):');
+  for (const p of portraitTasks) {
+    const ps = await stat(path.join(PORTRAITS_DIR, `${p.id}.webp`));
+    console.log(`    ${`${p.id}.webp`.padEnd(26)} ${(ps.size / 1024).toFixed(1).padStart(6)} KB`);
   }
   console.log(
-    `  L1 core subtotal:    ${(l1Bytes / 1024).toFixed(1).padStart(7)} KB / ${(L1_BUDGET_BYTES / 1024).toFixed(1)} KB budget`,
+    `  L1 core subtotal:        ${(l1Bytes / 1024).toFixed(1).padStart(7)} KB / ${(L1_BUDGET_BYTES / 1024).toFixed(1)} KB budget`,
   );
   console.log(`Done in ${Date.now() - startMs} ms.`);
 

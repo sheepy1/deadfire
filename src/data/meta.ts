@@ -281,7 +281,7 @@ export const GEM_AFFIXES: readonly GemAffixDef[] = [
     isT0: false,
     unit: 'percent',
     values: { common: 6, rare: 12, epic: 20, legendary: 32, mythic: 48 },
-    description: '距防线 ≤320px 目标增伤',
+    description: '对逼近城墙的近处敌人伤害提升',
   },
   {
     id: 'full_hp_dmg',
@@ -353,7 +353,7 @@ export const GEM_AFFIXES: readonly GemAffixDef[] = [
     isT0: true,
     unit: 'percent',
     values: { epic: 0.8, legendary: 1.8, mythic: 3.5 },
-    description: '命中非 Boss 概率秒杀（单次封顶 120×ATK）',
+    description: '命中非首领敌人时有概率直接秒杀',
   },
   {
     id: 'teleport_chance',
@@ -362,7 +362,7 @@ export const GEM_AFFIXES: readonly GemAffixDef[] = [
     isT0: true,
     unit: 'percent',
     values: { epic: 1.5, legendary: 3.0, mythic: 5.0 },
-    description: '命中非 Boss 概率传送回顶（单怪上限 2 次）',
+    description: '命中非首领敌人时有概率将其传送回战场顶端',
   },
   {
     id: 'exp_bonus',

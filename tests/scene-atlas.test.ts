@@ -6,10 +6,13 @@ import {
   ALL_REQUIRED_ATLAS_FRAMES,
   ARC_FRAMES,
   BOSS_IDS,
+  CORE_PET_IDS,
   DamageTextAggregator,
   GUN_SKIN_IDS,
+  HERO_SKIN_FRAMES,
   L1_ATLAS_BUDGET_BYTES,
   MONSTER_IDS,
+  PORTRAIT_IDS,
   WALL_STATE_FRAMES,
   formatDamageNumber,
   type EnemyHitEvent,
@@ -66,8 +69,14 @@ describe('Battle Atlas & Chapter Backgrounds', () => {
     expect(MONSTER_IDS).toHaveLength(10);
     expect(BOSS_IDS).toHaveLength(4);
     expect(GUN_SKIN_IDS).toHaveLength(4);
+    expect(HERO_SKIN_FRAMES).toHaveLength(4);
+    expect(CORE_PET_IDS).toHaveLength(4);
     expect(ARC_FRAMES).toHaveLength(3);
     expect(WALL_STATE_FRAMES).toHaveLength(3);
+    expect(atlas.frames['fx_glow_soft']).toBeDefined();
+    expect(atlas.frames['fx_decal_scorch']).toBeDefined();
+    expect(atlas.frames['fx_decal_frost']).toBeDefined();
+    expect(atlas.frames['fx_shell_casing']).toBeDefined();
 
     for (const id of [...MONSTER_IDS, ...BOSS_IDS]) {
       expect(atlas.animations[id], `missing animation group ${id}`).toEqual([
@@ -93,17 +102,24 @@ describe('Battle Atlas & Chapter Backgrounds', () => {
     }
   });
 
-  it('has valid WebP images for atlas and all 4 chapters and respects the <= 1.4 MB L1 budget', async () => {
+  it('has valid WebP images for atlas, 4 chapters, hero-banner, and 8 L2 portraits, respecting the <= 1.35 MB L1 target', async () => {
     const webpFiles = [
       'battle-atlas.webp',
       'bg-ch1.webp',
       'bg-ch2.webp',
       'bg-ch3.webp',
       'bg-ch4.webp',
+      'hero-banner.webp',
     ];
     for (const f of webpFiles) {
       const buf = await readFile(path.join(ASSETS_DIR, f));
       expect(isValidWebpHeader(buf), `${f} must have a valid RIFF/WEBP header`).toBe(true);
+      expect(buf.byteLength).toBeGreaterThan(1024);
+    }
+
+    for (const id of PORTRAIT_IDS) {
+      const buf = await readFile(path.join(ASSETS_DIR, 'portraits', `${id}.webp`));
+      expect(isValidWebpHeader(buf), `portraits/${id}.webp must be valid WebP`).toBe(true);
       expect(buf.byteLength).toBeGreaterThan(1024);
     }
 
@@ -112,7 +128,9 @@ describe('Battle Atlas & Chapter Backgrounds', () => {
     const bgCh1Size = (await stat(path.join(ASSETS_DIR, 'bg-ch1.webp'))).size;
     const l1Total = atlasWebpSize + atlasJsonSize + bgCh1Size;
 
+    expect(atlasWebpSize).toBeLessThanOrEqual(950 * 1024);
     expect(l1Total).toBeLessThanOrEqual(L1_ATLAS_BUDGET_BYTES);
+    expect(l1Total).toBeLessThanOrEqual(Math.floor(1.35 * 1024 * 1024));
   });
 });
 

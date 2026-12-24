@@ -267,7 +267,7 @@ export class AudioManager {
     try {
       const ctx = Howler.ctx;
       if (ctx && ctx.state === 'suspended') {
-        void ctx.resume();
+        void ctx.resume().catch(() => {});
       }
     } catch {
       // Silent fallback in headless/restricted environments

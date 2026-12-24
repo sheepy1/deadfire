@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { Viewer } from '@one2x/medeo-sdk';
 import type { BoardId } from '../../data';
 import type { BattleMode } from '../../engine/types';
@@ -16,6 +16,22 @@ import {
 } from './format';
 import { GemForgeTab } from './GemForgeTab';
 import { SupplyTab } from './SupplyTab';
+import {
+  IconArmor,
+  IconAttack,
+  IconBlueprint,
+  IconCoreModule,
+  IconCrosshair,
+  IconDiamond,
+  IconForge,
+  IconGem,
+  IconGold,
+  IconKey,
+  IconPower,
+  IconSupplyCrate,
+  IconWall,
+  IconWashStone,
+} from './TacticalIcons';
 import './lobby.css';
 
 export interface LobbyShellProps {
@@ -36,12 +52,16 @@ interface ToastState {
   tone: 'info' | 'ok' | 'warn';
 }
 
-const NAV_ITEMS: ReadonlyArray<{ id: LobbyTabId; label: string; icon: string }> = [
-  { id: 'campaign', label: '出征', icon: '⚔️' },
-  { id: 'equipment', label: '装备', icon: '🛡️' },
-  { id: 'forge', label: '宝石', icon: '💎' },
-  { id: 'supply', label: '军需', icon: '🎁' },
-  { id: 'armory', label: '军械', icon: '⚙️' },
+const NAV_ITEMS: ReadonlyArray<{ id: LobbyTabId; label: string; renderIcon: (active: boolean) => ReactNode }> = [
+  { id: 'campaign', label: '出征', renderIcon: () => <IconCrosshair size={18} /> },
+  { id: 'equipment', label: '装备', renderIcon: () => <IconArmor size={18} /> },
+  {
+    id: 'forge',
+    label: '宝石',
+    renderIcon: (active) => <IconGem size={18} color={active ? '#fb923c' : '#8b9db6'} />,
+  },
+  { id: 'supply', label: '军需', renderIcon: () => <IconSupplyCrate size={18} /> },
+  { id: 'armory', label: '军械', renderIcon: () => <IconCoreModule size={18} /> },
 ];
 
 export function LobbyShell({
@@ -108,8 +128,12 @@ export function LobbyShell({
       <header className="df-lobby-header">
         <div className="df-lobby-identity-row">
           <div className="df-brand-pill">
+            <span className="df-brand-emblem">
+              <IconCrosshair size={14} color="#ff8b3d" />
+            </span>
             <span className="df-brand-title">末日开火</span>
-            {isLocalFallback && <span className="df-local-tag">本地模式</span>}
+            <span className="df-brand-code">DEADFIRE</span>
+            {isLocalFallback && <span className="df-local-tag">本地</span>}
           </div>
 
           <div className="df-viewer-box">
@@ -142,44 +166,55 @@ export function LobbyShell({
           </div>
         </div>
 
+        {/* Gilded Combat Power & Metallic Stat Capsules */}
         <div className="df-power-strip">
           <div className="df-power-cell df-power-cell--cp">
-            <span className="df-power-label">总战力</span>
+            <span className="df-power-label">
+              <IconPower size={13} color="#facc15" />
+              <span>战力</span>
+            </span>
             <span className="df-power-val">{formatNumber(combatPower)}</span>
           </div>
           <div className="df-power-cell">
-            <span className="df-power-label">攻击 ATK</span>
+            <span className="df-power-label">
+              <IconAttack size={12} color="#fb923c" />
+              <span>攻击</span>
+            </span>
             <span className="df-power-val">{formatNumber(stats.atk)}</span>
           </div>
           <div className="df-power-cell">
-            <span className="df-power-label">城墙 HP</span>
+            <span className="df-power-label">
+              <IconWall size={12} color="#38bdf8" />
+              <span>城墙</span>
+            </span>
             <span className="df-power-val">{formatNumber(stats.maxWallHp)}</span>
           </div>
         </div>
 
+        {/* Compact Dark-Metal 6-Currency Capsule Strip with Custom Vector Icons */}
         <div className="df-currency-grid" aria-label="货币资源">
-          <div className="df-curr-chip df-curr-chip--gold">
-            <span className="df-curr-label">金币</span>
+          <div className="df-curr-chip df-curr-chip--gold" title="金币">
+            <IconGold size={13} color="#fbbf24" />
             <span className="df-curr-val">{formatNumber(profile.currencies.gold)}</span>
           </div>
-          <div className="df-curr-chip df-curr-chip--diamond">
-            <span className="df-curr-label">钻石</span>
+          <div className="df-curr-chip df-curr-chip--diamond" title="钻石">
+            <IconDiamond size={13} color="#38bdf8" />
             <span className="df-curr-val">{formatNumber(profile.currencies.diamond)}</span>
           </div>
-          <div className="df-curr-chip df-curr-chip--bp">
-            <span className="df-curr-label">图纸</span>
+          <div className="df-curr-chip df-curr-chip--bp" title="装备图纸">
+            <IconBlueprint size={13} color="#60a5fa" />
             <span className="df-curr-val">{formatNumber(profile.currencies.blueprints)}</span>
           </div>
-          <div className="df-curr-chip df-curr-chip--nkey">
-            <span className="df-curr-label">普通钥</span>
+          <div className="df-curr-chip df-curr-chip--nkey" title="普通军需钥匙">
+            <IconKey size={13} color="#cbd5e1" />
             <span className="df-curr-val">{formatNumber(profile.currencies.normalKeys)}</span>
           </div>
-          <div className="df-curr-chip df-curr-chip--rkey">
-            <span className="df-curr-label">璀璨钥</span>
+          <div className="df-curr-chip df-curr-chip--rkey" title="璀璨军需钥匙">
+            <IconKey size={13} color="#f472b6" />
             <span className="df-curr-val">{formatNumber(profile.currencies.radiantKeys)}</span>
           </div>
-          <div className="df-curr-chip df-curr-chip--wash">
-            <span className="df-curr-label">洗练石</span>
+          <div className="df-curr-chip df-curr-chip--wash" title="洗练石">
+            <IconWashStone size={13} color="#c084fc" />
             <span className="df-curr-val">{formatNumber(profile.currencies.washStones)}</span>
           </div>
         </div>
@@ -188,7 +223,10 @@ export function LobbyShell({
       {/* Pending Wash Reminder when browsing other tabs */}
       {profile.pendingWash && activeTab !== 'forge' && (
         <div className="df-notice-bar df-notice-bar--warn">
-          <span>🔮 你有未确认的宝石洗练结果</span>
+          <span className="df-inline-icon">
+            <IconForge size={14} color="#facc15" />
+            <span>你有未确认的宝石洗练结果</span>
+          </span>
           <button
             type="button"
             className="df-mini-btn df-mini-btn--accent"
@@ -280,7 +318,7 @@ export function LobbyShell({
         )}
       </main>
 
-      {/* Bottom 5-Tab Navigation */}
+      {/* Bottom 5-Tab Heavy Tactical Navigation */}
       <nav className="df-bottom-nav" aria-label="大厅主导航">
         {NAV_ITEMS.map((item) => {
           const active = activeTab === item.id;
@@ -296,9 +334,9 @@ export function LobbyShell({
               }}
             >
               <span className="df-nav-icon" aria-hidden="true">
-                {item.icon}
+                {item.renderIcon(active)}
               </span>
-              <span>{item.label}</span>
+              <span className="df-nav-label">{item.label}</span>
               {redDots[item.id] && <span className="df-red-dot" aria-label="有可操作项" />}
             </button>
           );

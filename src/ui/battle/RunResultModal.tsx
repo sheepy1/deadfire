@@ -1,6 +1,22 @@
-import { useMemo } from 'react';
-import { STAGE_MAP } from '../../data';
+import { useMemo, type ReactNode } from 'react';
+import { ACTIVE_SKILL_MAP, STAGE_MAP, SYNERGY_MAP, type ActiveSkillId, type SynergyId } from '../../data';
 import type { RunSummary } from '../../engine/types';
+import {
+  IconBlueprint,
+  IconCoreModule,
+  IconCrosshair,
+  IconDiamond,
+  IconElement,
+  IconFire,
+  IconGold,
+  IconKey,
+  IconRifle,
+  IconSparkle,
+  IconStar,
+  IconSweep,
+  IconTrophy,
+  IconWashStone,
+} from '../lobby/TacticalIcons';
 import { formatCompact, formatDuration, resolveDamageSource } from './battleMeta';
 import './battle.css';
 
@@ -32,6 +48,36 @@ export interface RunResultModalProps {
   onOpenBoards: () => void;
 }
 
+function renderDamageSourceIcon(sourceKey: string, color: string): ReactNode {
+  if (sourceKey === 'gun' || sourceKey === 'main_gun' || sourceKey === 'rifle') {
+    return <IconRifle size={13} color={color} />;
+  }
+  if (sourceKey === 'wall_reflect' || sourceKey === 'reflect') {
+    return <IconSweep size={13} color={color} />;
+  }
+  if (sourceKey === 'burn') {
+    return <IconElement element="fire" size={13} color={color} />;
+  }
+  if (sourceKey === 'ice_shatter' || sourceKey === 'dry_ice_shatter') {
+    return <IconElement element="ice" size={13} color={color} />;
+  }
+  if (sourceKey === 'shock_arc' || sourceKey === 'shock_crit_arc') {
+    return <IconElement element="electric" size={13} color={color} />;
+  }
+  if (sourceKey === 'elemental_chaos' || sourceKey === 'syn_elemental_chaos') {
+    return <IconSparkle size={13} color={color} />;
+  }
+  const active = ACTIVE_SKILL_MAP[sourceKey as ActiveSkillId];
+  if (active) {
+    return <IconElement element={active.element} size={13} color={color} />;
+  }
+  const syn = SYNERGY_MAP[sourceKey as SynergyId];
+  if (syn) {
+    return <IconSparkle size={13} color="#facc15" />;
+  }
+  return <IconCrosshair size={13} color={color} />;
+}
+
 export function RunResultModal({
   summary,
   rewards,
@@ -59,13 +105,13 @@ export function RunResultModal({
 
   const rewardItems = useMemo(() => {
     if (!rewards) return [];
-    const list: Array<{ label: string; value: number; color: string }> = [
-      { label: '金币', value: rewards.gold, color: '#facc15' },
-      { label: '钻石', value: rewards.diamond, color: '#38bdf8' },
-      { label: '装备图纸', value: rewards.blueprints, color: '#fb923c' },
-      { label: '普通钥匙', value: rewards.normalKeys, color: '#cbd5e1' },
-      { label: '璀璨钥匙', value: rewards.radiantKeys, color: '#f43f5e' },
-      { label: '洗练石', value: rewards.washStones, color: '#c084fc' },
+    const list: Array<{ label: string; value: number; color: string; icon: ReactNode }> = [
+      { label: '金币', value: rewards.gold, color: '#facc15', icon: <IconGold size={16} color="#fbbf24" /> },
+      { label: '钻石', value: rewards.diamond, color: '#38bdf8', icon: <IconDiamond size={16} color="#38bdf8" /> },
+      { label: '装备图纸', value: rewards.blueprints, color: '#93c5fd', icon: <IconBlueprint size={16} color="#60a5fa" /> },
+      { label: '普通钥匙', value: rewards.normalKeys, color: '#e2e8f0', icon: <IconKey size={16} color="#cbd5e1" /> },
+      { label: '璀璨钥匙', value: rewards.radiantKeys, color: '#f472b6', icon: <IconKey size={16} color="#f472b6" /> },
+      { label: '洗练石', value: rewards.washStones, color: '#c084fc', icon: <IconWashStone size={16} color="#c084fc" /> },
     ];
     return list.filter((item) => item.value > 0);
   }, [rewards]);
@@ -85,8 +131,11 @@ export function RunResultModal({
       aria-label="战斗结算"
       data-testid="run-result-modal"
     >
-      <div className="df-modal-panel">
-        <header className="df-result-header">
+      <div className="df-modal-panel df-result-panel">
+        <header className={`df-result-header ${showVictoryTone ? 'is-victory' : 'is-defeat'}`}>
+          <div className="df-result-kicker">
+            {showVictoryTone ? 'OPERATION COMPLETE' : 'DEFENSE BREACHED'}
+          </div>
           <h2 className={`df-result-title ${showVictoryTone ? 'is-victory' : 'is-defeat'}`}>
             {isEndless
               ? '尸潮防线结算'
@@ -110,7 +159,7 @@ export function RunResultModal({
                     className={`df-star-item ${lit ? 'is-lit' : ''}`}
                     style={lit ? { animationDelay: `${(idx - 1) * 0.14}s` } : undefined}
                   >
-                    ★
+                    <IconStar size={idx === 2 ? 36 : 30} filled={lit} />
                   </span>
                 );
               })}
@@ -123,17 +172,20 @@ export function RunResultModal({
           <div className="df-records-row" data-testid="result-new-records">
             {newRecords.campaignStage !== undefined && (
               <span className="df-record-badge">
-                🏆 新纪录 · 通关第 {newRecords.campaignStage} 关
+                <IconTrophy size={12} color="#facc15" />
+                <span>新纪录 · 通关第 {newRecords.campaignStage} 关</span>
               </span>
             )}
             {newRecords.endlessWave !== undefined && (
               <span className="df-record-badge">
-                🏆 新纪录 · 无尽第 {newRecords.endlessWave} 波
+                <IconTrophy size={12} color="#facc15" />
+                <span>新纪录 · 无尽第 {newRecords.endlessWave} 波</span>
               </span>
             )}
             {newRecords.peakDps !== undefined && (
               <span className="df-record-badge">
-                🔥 峰值 DPS 新高 {formatCompact(newRecords.peakDps)}
+                <IconFire size={12} color="#fb923c" />
+                <span>峰值秒伤新高 {formatCompact(newRecords.peakDps)}</span>
               </span>
             )}
           </div>
@@ -146,7 +198,7 @@ export function RunResultModal({
             <div className="df-stat-box-val">{formatCompact(summary.kills)}</div>
           </div>
           <div className="df-stat-box">
-            <div className="df-stat-box-label">峰值 DPS</div>
+            <div className="df-stat-box-label">峰值秒伤</div>
             <div className="df-stat-box-val" style={{ color: '#fb923c' }}>
               {formatCompact(summary.peakDps)}
             </div>
@@ -159,7 +211,7 @@ export function RunResultModal({
           </div>
         </div>
 
-        {/* Rewards & Unlocks */}
+        {/* Iconified Rewards & Unlocks */}
         {rewards && (rewardItems.length > 0 || rewards.unlockedCoreName || rewards.unlockedSkinName) && (
           <section className="df-rewards-box" data-testid="result-rewards">
             <div className="df-rewards-head">
@@ -173,10 +225,11 @@ export function RunResultModal({
               <div className="df-rewards-grid">
                 {rewardItems.map((item) => (
                   <div key={item.label} className="df-reward-chip">
-                    <span className="df-reward-chip-label">{item.label}</span>
+                    <span className="df-reward-chip-icon">{item.icon}</span>
                     <span className="df-reward-chip-val" style={{ color: item.color }}>
                       +{formatCompact(item.value)}
                     </span>
+                    <span className="df-reward-chip-label">{item.label}</span>
                   </div>
                 ))}
               </div>
@@ -184,26 +237,26 @@ export function RunResultModal({
 
             {rewards.unlockedCoreName && (
               <div className="df-unlock-banner" data-testid="result-unlock-core">
-                <span>✦</span>
-                <span>新解锁核心幻形：{rewards.unlockedCoreName}</span>
+                <IconCoreModule size={15} color="#fde047" />
+                <span>新解锁核心伴飞宠物：{rewards.unlockedCoreName}</span>
               </div>
             )}
 
             {rewards.unlockedSkinName && (
               <div className="df-unlock-banner" data-testid="result-unlock-skin">
-                <span>⌖</span>
-                <span>新解锁枪械皮肤：{rewards.unlockedSkinName}</span>
+                <IconRifle size={15} color="#fde047" />
+                <span>新解锁先锋官武器：{rewards.unlockedSkinName}</span>
               </div>
             )}
           </section>
         )}
 
-        {/* Damage Breakdown Bar Chart */}
+        {/* Sharper Damage Breakdown Bar Chart */}
         {damageRows.length > 0 && (
           <section className="df-dmg-box" data-testid="result-damage-chart">
             <h3 className="df-dmg-title">
               <span>伤害来源构成</span>
-              <span style={{ color: '#94a3b8', fontWeight: 600 }}>
+              <span style={{ color: '#fde047', fontWeight: 800 }}>
                 协同 {summary.synergiesTriggered} 条
               </span>
             </h3>
@@ -212,19 +265,21 @@ export function RunResultModal({
                 <div key={row.key} className="df-dmg-row">
                   <div className="df-dmg-row-meta">
                     <span className="df-dmg-source-name">
-                      <span style={{ color: row.color }}>{row.glyph}</span>
+                      {renderDamageSourceIcon(row.key, row.color)}
                       <span>{row.label}</span>
                     </span>
                     <span className="df-dmg-source-val">
-                      {formatCompact(row.dmg)} ({row.pct.toFixed(1)}%)
+                      {formatCompact(row.dmg)}{' '}
+                      <span style={{ color: row.color }}>({row.pct.toFixed(1)}%)</span>
                     </span>
                   </div>
                   <div className="df-dmg-bar-track">
                     <div
                       className="df-dmg-bar-fill"
                       style={{
-                        width: `${Math.max(2, row.pct)}%`,
-                        background: row.color,
+                        width: `${Math.max(3, row.pct)}%`,
+                        background: `linear-gradient(90deg, ${row.color}aa 0%, ${row.color} 100%)`,
+                        boxShadow: `0 0 8px ${row.color}66`,
                       }}
                     />
                   </div>

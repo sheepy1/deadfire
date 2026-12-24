@@ -195,7 +195,7 @@ export const BOSSES: readonly BossDef[] = [
     expDrop: 220,
     weaknesses: ['electric', 'energy'],
     resistances: { physical: 0.7 },
-    description: '50% 血狂暴冲锋（移速 +40% 持续 4s），每 8s 震地额外扣墙 40',
+    description: '半血触发狂暴冲锋，每隔 8 秒重踏震地冲击城墙',
   },
   {
     id: 'boss_volt_queen',
@@ -209,7 +209,7 @@ export const BOSSES: readonly BossDef[] = [
     expDrop: 280,
     weaknesses: ['fire', 'ice'],
     resistances: { electric: 0.5 },
-    description: '每 9s 召唤 4 只翼膜飞蝠并齐射 2 枚感电弹（砸墙 35）',
+    description: '每隔 9 秒召唤翼膜飞蝠并齐射高压感电弹袭击防线',
   },
   {
     id: 'boss_cryo_titan',
@@ -223,7 +223,7 @@ export const BOSSES: readonly BossDef[] = [
     expDrop: 340,
     weaknesses: ['fire', 'energy'],
     resistances: { ice: 0 },
-    description: '每 12s 展开 4s 15% 血寒霜护盾（火伤双倍破盾），未破则回血 5%',
+    description: '每隔 12 秒展开厚重寒霜护盾（火伤双倍破盾），未击破会回复生命',
   },
   {
     id: 'boss_meltdown',
@@ -237,7 +237,7 @@ export const BOSSES: readonly BossDef[] = [
     expDrop: 420,
     weaknesses: ['ice', 'energy'],
     resistances: { fire: 0.5 },
-    description: '每 10s 招 2 只自爆体并齐射 3 枚可拦截熔岩弹（每枚 4×stageHpBase，砸墙 120）',
+    description: '每隔 10 秒召唤自爆体并齐射 3 枚高危熔岩弹（可集火击毁拦截）',
   },
 ];
 

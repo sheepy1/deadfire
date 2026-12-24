@@ -1,5 +1,12 @@
 import type { CardId } from '../../data';
 import type { SkillOffer } from '../../engine/types';
+import {
+  IconCardGlyph,
+  IconChevronUp,
+  IconElement,
+  IconRefresh,
+  IconSparkle,
+} from '../lobby/TacticalIcons';
 import { ELEMENT_VISUALS, RARITY_LABELS } from './battleMeta';
 import './battle.css';
 
@@ -38,10 +45,11 @@ export function SkillPickerModal({
       aria-label="升级三选一"
       data-testid="skill-picker-modal"
     >
-      <div className="df-modal-panel">
+      <div className="df-modal-panel df-picker-panel">
         <div className="df-picker-head">
           <span className="df-picker-level-pill">
-            <span>⬆ 等级提升 LV.{level}</span>
+            <IconChevronUp size={13} color="#fef08a" />
+            <span>等级提升 LV.{level}</span>
             {pendingLevelUps > 1 && <span>· 待选 ×{pendingLevelUps}</span>}
           </span>
           <h2 className="df-picker-title">选择战术强化</h2>
@@ -49,9 +57,18 @@ export function SkillPickerModal({
         </div>
 
         <div className="df-picker-cards">
-          {offers.map((offer) => {
+          {offers.map((offer, idx) => {
             const isSynergy = offer.kind === 'synergy' || offer.rarity === 'gold';
             const elemVis = offer.element ? ELEMENT_VISUALS[offer.element] : null;
+            const customGlyph = !isSynergy ? IconCardGlyph({ cardId: offer.cardId, size: 20 }) : null;
+            const accentColor =
+              offer.kind === 'gun_upgrade'
+                ? offer.rarity === 'purple'
+                  ? '#c084fc'
+                  : '#38bdf8'
+                : offer.kind === 'fallback'
+                  ? '#4ade80'
+                  : elemVis?.color ?? '#e2e8f0';
             const stackText =
               offer.maxStacks === null
                 ? `${offer.currentStacks} / ∞`
@@ -62,79 +79,112 @@ export function SkillPickerModal({
                 key={offer.cardId}
                 type="button"
                 className={`df-offer-card rarity-${offer.rarity}`}
+                style={{ animationDelay: `${idx * 55}ms` }}
                 onClick={() => onPick(offer.cardId)}
                 data-testid={`offer-card-${offer.cardId}`}
               >
+                {/* Top Quality Metallic Trim Strip */}
+                <span className={`df-offer-trim rarity-${offer.rarity}`} aria-hidden="true" />
+
                 {isSynergy && (
-                  <span className="df-synergy-corner-ribbon">★ 协同进化</span>
+                  <span className="df-synergy-corner-ribbon">
+                    <IconSparkle size={10} color="#1c1002" />
+                    <span>协同进化</span>
+                  </span>
                 )}
 
                 <div className="df-offer-top">
                   <div className="df-offer-title-row">
                     <span
-                      className="df-offer-icon"
+                      className={`df-offer-icon ${isSynergy ? 'is-synergy' : ''}`}
                       style={
-                        elemVis
+                        isSynergy
                           ? {
-                              background: elemVis.bg,
-                              border: `1px solid ${elemVis.border}`,
-                              color: elemVis.color,
+                              background: 'radial-gradient(circle, rgba(250, 204, 21, 0.35), rgba(180, 83, 9, 0.25))',
+                              border: '1.5px solid #facc15',
+                              boxShadow: '0 0 16px rgba(250, 204, 21, 0.5)',
                             }
-                          : {
-                              background: 'rgba(148, 163, 184, 0.16)',
-                              border: '1px solid rgba(148, 163, 184, 0.45)',
-                              color: '#e2e8f0',
-                            }
+                          : customGlyph
+                            ? {
+                                background: `radial-gradient(circle, ${accentColor}30, rgba(11, 17, 29, 0.92))`,
+                                border: `1.5px solid ${accentColor}99`,
+                                boxShadow: `0 0 12px ${accentColor}38`,
+                              }
+                            : elemVis
+                              ? {
+                                  background: `radial-gradient(circle, ${elemVis.bg}, rgba(11, 17, 29, 0.92))`,
+                                  border: `1.5px solid ${elemVis.border}`,
+                                  boxShadow: `0 0 12px ${elemVis.color}38`,
+                                }
+                              : {
+                                  background: 'rgba(148, 163, 184, 0.16)',
+                                  border: '1.5px solid rgba(148, 163, 184, 0.45)',
+                                }
                       }
                     >
-                      {isSynergy ? '✦' : (elemVis?.glyph ?? '◈')}
+                      {isSynergy ? (
+                        <IconSparkle size={20} color="#fde047" />
+                      ) : customGlyph ? (
+                        customGlyph
+                      ) : offer.element ? (
+                        <IconElement element={offer.element} size={20} color={elemVis?.color} />
+                      ) : (
+                        <IconElement element="physical" size={18} color="#e2e8f0" />
+                      )}
                     </span>
-                    <span className="df-offer-name">{offer.title}</span>
+
+                    <div className="df-offer-title-block">
+                      <span className="df-offer-name">{offer.title}</span>
+                      <div className="df-offer-meta-row">
+                        <span
+                          className="df-tag-pill"
+                          style={{
+                            background: isSynergy
+                              ? 'rgba(250, 204, 21, 0.22)'
+                              : 'rgba(51, 65, 85, 0.65)',
+                            borderColor: isSynergy
+                              ? 'rgba(250, 204, 21, 0.72)'
+                              : 'rgba(100, 116, 139, 0.45)',
+                            color: isSynergy ? '#fef08a' : '#e2e8f0',
+                          }}
+                        >
+                          {KIND_LABELS[offer.kind] ?? RARITY_LABELS[offer.rarity]}
+                        </span>
+
+                        {elemVis && offer.element && (
+                          <span
+                            className="df-tag-pill"
+                            style={{
+                              background: elemVis.bg,
+                              borderColor: elemVis.border,
+                              color: elemVis.color,
+                            }}
+                          >
+                            <IconElement element={offer.element} size={10} color={elemVis.color} />
+                            <span>{elemVis.label}</span>
+                          </span>
+                        )}
+
+                        <span className="df-stack-pill">层数 {stackText}</span>
+                      </div>
+                    </div>
                   </div>
-                </div>
-
-                <div className="df-offer-meta-row">
-                  <span
-                    className="df-tag-pill"
-                    style={{
-                      background: isSynergy
-                        ? 'rgba(250, 204, 21, 0.2)'
-                        : 'rgba(51, 65, 85, 0.65)',
-                      borderColor: isSynergy
-                        ? 'rgba(250, 204, 21, 0.7)'
-                        : 'rgba(100, 116, 139, 0.45)',
-                      color: isSynergy ? '#fef08a' : '#e2e8f0',
-                    }}
-                  >
-                    {KIND_LABELS[offer.kind] ?? RARITY_LABELS[offer.rarity]}
-                  </span>
-
-                  {elemVis && (
-                    <span
-                      className="df-tag-pill"
-                      style={{
-                        background: elemVis.bg,
-                        borderColor: elemVis.border,
-                        color: elemVis.color,
-                      }}
-                    >
-                      {elemVis.glyph} {elemVis.label}
-                    </span>
-                  )}
-
-                  <span className="df-stack-pill">层数 {stackText}</span>
                 </div>
 
                 <p className="df-offer-desc">{offer.description}</p>
 
                 {offer.prereqLabels && offer.prereqLabels.length > 0 && (
                   <div className="df-offer-prereqs">
-                    <span>前置达成：</span>
-                    {offer.prereqLabels.map((label) => (
-                      <span key={label} className="df-stack-pill">
-                        {label}
-                      </span>
-                    ))}
+                    <span className="df-prereq-kicker">双前置激活链</span>
+                    <div className="df-prereq-chain">
+                      {offer.prereqLabels.map((label, i) => (
+                        <span key={label} className="df-prereq-chain-group">
+                          {i > 0 && <span className="df-prereq-plus">+</span>}
+                          <span className="df-prereq-node">{label}</span>
+                        </span>
+                      ))}
+                      <span className="df-prereq-arrow">→ 进化</span>
+                    </div>
                   </div>
                 )}
               </button>
@@ -149,9 +199,14 @@ export function SkillPickerModal({
           onClick={onReroll}
           data-testid="offer-reroll-btn"
         >
-          {rerollsLeft > 0
-            ? `↻ 免费换一批（剩余 ${rerollsLeft} 次）`
-            : '本局免费刷新次数已用完'}
+          {rerollsLeft > 0 ? (
+            <span className="df-btn-inline">
+              <IconRefresh size={14} color="#7dd3fc" />
+              <span>免费换一批（剩余 {rerollsLeft} 次）</span>
+            </span>
+          ) : (
+            '本局免费刷新次数已用完'
+          )}
         </button>
       </div>
     </div>

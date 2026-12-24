@@ -14,6 +14,16 @@ import {
 } from '../../meta';
 import type { MetaCommand, MetaDispatchResult } from '../../platform/metaGateway';
 import { formatAffixValue, formatNumber, getAffixLabel, isT0Affix, type UiSoundKind } from './format';
+import {
+  IconBlueprint,
+  IconDiamond,
+  IconFire,
+  IconGem,
+  IconGold,
+  IconKey,
+  IconSparkle,
+  IconSupplyCrate,
+} from './TacticalIcons';
 
 export interface SupplyTabProps {
   profile: PlayerProfile;
@@ -100,69 +110,100 @@ export function SupplyTab({
         </div>
       )}
 
-      {/* Normal Chest */}
-      <div className="df-card">
-        <div className="df-card-header">
-          <div>
-            <h3 className="df-section-title">📦 {CHEST_CONFIGS.normal.name}</h3>
+      {/* Normal Tactical Supply Drop Pod */}
+      <div className="df-card df-supply-pod df-supply-pod--normal">
+        <div className="df-supply-pod-head">
+          <div className="df-supply-pod-emblem df-supply-pod-emblem--normal">
+            <IconSupplyCrate size={30} color="#7dd3fc" />
+          </div>
+          <div className="df-supply-pod-meta">
+            <div className="df-card-header">
+              <h3 className="df-section-title">{CHEST_CONFIGS.normal.name}</h3>
+              <span className="df-pill df-inline-icon">
+                <IconKey size={11} color="#cbd5e1" />
+                <span>钥匙 {profile.currencies.normalKeys}</span>
+              </span>
+            </div>
             <div className="df-muted">
               绿 58% · 蓝 30% · 紫 10.5% · 橙 1.5% ｜ 十连必出紫及以上
             </div>
+            <div className="df-supply-bonus-row">
+              <span className="df-inline-icon">
+                <IconBlueprint size={11} color="#93c5fd" />
+                <span>图纸 ×{CHEST_CONFIGS.normal.bonusBlueprintsPerPull}</span>
+              </span>
+              <span className="df-inline-icon">
+                <IconGold size={11} color="#fbbf24" />
+                <span>金币 ×{CHEST_CONFIGS.normal.bonusGoldPerPull}</span>
+              </span>
+            </div>
           </div>
-          <span className="df-pill">钥匙 {profile.currencies.normalKeys}</span>
-        </div>
-
-        <div className="df-muted">
-          每抽固定附赠：图纸 ×{CHEST_CONFIGS.normal.bonusBlueprintsPerPull} + 金币 ×
-          {CHEST_CONFIGS.normal.bonusGoldPerPull}
         </div>
 
         <div className="df-pull-grid">
           <button
             type="button"
-            className="df-btn df-btn--cyan"
+            className="df-btn df-btn--cyan df-inline-icon"
             disabled={busy || invFullForSingle || profile.currencies.normalKeys < 1}
             onClick={() => void handleOpenChest('normal', 1, false)}
           >
-            单抽 · 1 钥匙
+            <IconKey size={13} color="#bae6fd" />
+            <span>单抽 · 1 钥匙</span>
           </button>
           <button
             type="button"
-            className="df-btn df-btn--gold"
+            className="df-btn df-btn--gold df-inline-icon"
             disabled={busy || invFullForTen || profile.currencies.normalKeys < 10}
             onClick={() => void handleOpenChest('normal', 10, false)}
           >
-            十连 · 10 钥匙
+            <IconKey size={13} color="#fef08a" />
+            <span>十连 · 10 钥匙</span>
           </button>
         </div>
       </div>
 
-      {/* Radiant Chest */}
-      <div className="df-card df-chest-card--radiant">
-        <div className="df-card-header">
-          <div>
-            <h3 className="df-section-title">✨ {CHEST_CONFIGS.radiant.name}</h3>
+      {/* Radiant Mythic Supply Drop Pod */}
+      <div className="df-card df-supply-pod df-supply-pod--radiant df-chest-card--radiant">
+        <div className="df-supply-pod-head">
+          <div className="df-supply-pod-emblem df-supply-pod-emblem--radiant">
+            <IconSupplyCrate size={30} color="#fde047" />
+          </div>
+          <div className="df-supply-pod-meta">
+            <div className="df-card-header">
+              <h3 className="df-section-title df-inline-icon" style={{ color: '#fef08a' }}>
+                <IconSparkle size={15} color="#facc15" />
+                <span>{CHEST_CONFIGS.radiant.name}</span>
+              </h3>
+              <span className="df-pill df-pill--t0 df-inline-icon">
+                <IconKey size={11} color="#f472b6" />
+                <span>璀璨 {profile.currencies.radiantKeys}</span>
+              </span>
+            </div>
             <div className="df-muted">
               蓝 42% · 紫 43% · 橙 12.5% · 红 2.5% ｜ 十连必出橙及以上
             </div>
+            <div className="df-supply-bonus-row">
+              <span className="df-inline-icon">
+                <IconBlueprint size={11} color="#93c5fd" />
+                <span>图纸 ×{CHEST_CONFIGS.radiant.bonusBlueprintsPerPull}</span>
+              </span>
+              <span className="df-inline-icon">
+                <IconGold size={11} color="#fbbf24" />
+                <span>金币 ×{CHEST_CONFIGS.radiant.bonusGoldPerPull}</span>
+              </span>
+            </div>
           </div>
-          <span className="df-pill df-pill--t0">璀璨钥匙 {profile.currencies.radiantKeys}</span>
-        </div>
-
-        <div className="df-muted">
-          每抽固定附赠：图纸 ×{CHEST_CONFIGS.radiant.bonusBlueprintsPerPull} + 金币 ×
-          {CHEST_CONFIGS.radiant.bonusGoldPerPull}
         </div>
 
         {/* 40-pull Mythic Pity Bar */}
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
           <div className="df-card-header">
             <span className="df-muted">神话红宝石保底进度</span>
             <span style={{ fontSize: 11, fontWeight: 800, color: '#fda4af' }}>
               {radiantPity} / {RADIANT_MYTHIC_PITY}（再抽 {pityRemain} 次必出红）
             </span>
           </div>
-          <div className="df-progress-track">
+          <div className="df-progress-track df-progress-track--luminous">
             <div className="df-progress-fill df-progress-fill--red" style={{ width: `${pityPct}%` }} />
           </div>
         </div>
@@ -170,38 +211,42 @@ export function SupplyTab({
         <div className="df-pull-grid">
           <button
             type="button"
-            className="df-btn df-btn--purple"
+            className="df-btn df-btn--purple df-inline-icon"
             disabled={busy || invFullForSingle || profile.currencies.radiantKeys < 1}
             onClick={() => void handleOpenChest('radiant', 1, false)}
           >
-            钥匙单抽 · 1 璀璨
+            <IconKey size={13} color="#f472b6" />
+            <span>钥匙单抽 · 1</span>
           </button>
           <button
             type="button"
-            className="df-btn df-btn--gold"
+            className="df-btn df-btn--gold df-inline-icon"
             disabled={busy || invFullForTen || profile.currencies.radiantKeys < 10}
             onClick={() => void handleOpenChest('radiant', 10, false)}
           >
-            钥匙十连 · 10 璀璨
+            <IconKey size={13} color="#facc15" />
+            <span>钥匙十连 · 10</span>
           </button>
           <button
             type="button"
-            className="df-btn df-btn--cyan"
+            className="df-btn df-btn--cyan df-inline-icon"
             disabled={
               busy || invFullForSingle || profile.currencies.diamond < RADIANT_DIAMOND_SINGLE
             }
             onClick={() => void handleOpenChest('radiant', 1, true)}
           >
-            钻石单抽 · {RADIANT_DIAMOND_SINGLE} 钻
+            <IconDiamond size={13} color="#7dd3fc" />
+            <span>钻石单抽 · {RADIANT_DIAMOND_SINGLE}</span>
           </button>
           <button
             type="button"
-            className="df-btn df-btn--fire"
+            className="df-btn df-btn--fire df-inline-icon"
             style={{ padding: '8px 10px', fontSize: 12 }}
             disabled={busy || invFullForTen || profile.currencies.diamond < RADIANT_DIAMOND_TEN}
             onClick={() => void handleOpenChest('radiant', 10, true)}
           >
-            钻石十连 · {RADIANT_DIAMOND_TEN} 钻
+            <IconDiamond size={13} color="#1a0b02" />
+            <span>钻石十连 · {RADIANT_DIAMOND_TEN}</span>
           </button>
         </div>
       </div>
@@ -217,9 +262,16 @@ export function SupplyTab({
         >
           <div className="df-modal" onClick={(e) => e.stopPropagation()}>
             <div className="df-card-header">
-              <h3 className="df-section-title">
-                {reveal.gotMythic ? '🔥 红光爆出 · ' : '🎉 '}
-                {reveal.chestName}揭晓
+              <h3 className="df-section-title df-inline-icon">
+                {reveal.gotMythic ? (
+                  <IconFire size={18} color="#f43f5e" />
+                ) : (
+                  <IconSparkle size={17} color="#facc15" />
+                )}
+                <span>
+                  {reveal.gotMythic ? '红光爆出 · ' : ''}
+                  {reveal.chestName}揭晓
+                </span>
               </h3>
               {!reveal.shaking && (
                 <button
@@ -234,27 +286,39 @@ export function SupplyTab({
 
             {reveal.shaking ? (
               <div className="df-chest-shaking">
-                <div style={{ fontSize: 44 }}>🎁</div>
-                <div style={{ fontSize: 14, fontWeight: 800, color: '#facc15', marginTop: 8 }}>
-                  军需补给空投开启中…
+                <div className="df-chest-shake-orb">
+                  <IconSupplyCrate size={48} color="#facc15" />
+                </div>
+                <div style={{ fontSize: 14, fontWeight: 900, color: '#fef08a', marginTop: 12 }}>
+                  军需空投舱解锁中…
                 </div>
               </div>
             ) : (
               <>
-                <div className="df-muted">
-                  固定附赠：金币 +{formatNumber(reveal.data.bonusGold)} · 图纸 +
-                  {reveal.data.bonusBlueprints}
+                <div className="df-supply-bonus-row">
+                  <span className="df-muted">固定附赠：</span>
+                  <span className="df-inline-icon" style={{ color: '#fbbf24', fontSize: 11, fontWeight: 800 }}>
+                    <IconGold size={12} color="#fbbf24" />
+                    <span>+{formatNumber(reveal.data.bonusGold)}</span>
+                  </span>
+                  <span className="df-inline-icon" style={{ color: '#93c5fd', fontSize: 11, fontWeight: 800 }}>
+                    <IconBlueprint size={12} color="#93c5fd" />
+                    <span>+{reveal.data.bonusBlueprints}</span>
+                  </span>
                 </div>
 
                 <div className="df-reveal-grid">
                   {reveal.data.gems.map((gem, idx) => {
                     const rDef = GEM_RARITY_MAP[gem.rarity];
+                    const t0 = isT0Affix(gem.affixId);
                     const cls =
                       gem.rarity === 'mythic'
                         ? 'df-reveal-item--mythic'
                         : gem.rarity === 'legendary'
                           ? 'df-reveal-item--legendary'
-                          : '';
+                          : gem.rarity === 'epic'
+                            ? 'df-reveal-item--epic'
+                            : '';
                     return (
                       <div
                         key={gem.uid}
@@ -264,19 +328,26 @@ export function SupplyTab({
                           animationDelay: `${idx * 45}ms`,
                         }}
                       >
-                        <div className="df-gem-head">
-                          <span style={{ fontSize: 11, fontWeight: 800, color: rDef.color }}>
-                            {rDef.label} · {EQUIP_SLOT_MAP[gem.slot].name}
-                          </span>
-                          {isT0Affix(gem.affixId) && (
-                            <span className="df-pill df-pill--t0">★T0</span>
-                          )}
-                        </div>
-                        <div style={{ fontSize: 12, fontWeight: 700, marginTop: 4 }}>
-                          {getAffixLabel(gem.affixId)}{' '}
-                          <span style={{ color: '#facc15' }}>
-                            {formatAffixValue(gem.affixId, gem.value)}
-                          </span>
+                        {t0 && <span className="df-t0-ribbon">★ 极品</span>}
+                        <div className="df-gem-top-row">
+                          <div
+                            className="df-gem-totem"
+                            style={{
+                              borderColor: `${rDef.color}aa`,
+                              boxShadow: `0 0 14px ${rDef.color}55`,
+                            }}
+                          >
+                            <IconGem size={19} color={rDef.color} />
+                          </div>
+                          <div className="df-gem-meta">
+                            <div className="df-gem-rarity-line" style={{ color: rDef.color }}>
+                              {rDef.label} · {EQUIP_SLOT_MAP[gem.slot].name}
+                            </div>
+                            <div className="df-gem-affix-line">{getAffixLabel(gem.affixId)}</div>
+                            <div className="df-gem-value-line">
+                              {formatAffixValue(gem.affixId, gem.value)}
+                            </div>
+                          </div>
                         </div>
                       </div>
                     );

@@ -27,6 +27,14 @@ import {
   isT0Affix,
   type UiSoundKind,
 } from './format';
+import {
+  IconForge,
+  IconGem,
+  IconGold,
+  IconLock,
+  IconSparkle,
+  IconWashStone,
+} from './TacticalIcons';
 
 export interface GemForgeTabProps {
   profile: PlayerProfile;
@@ -165,7 +173,7 @@ export function GemForgeTab({
       setLastTriggeredPity(data.triggeredPity);
       onPlayUiSound?.('wash');
       if (data.triggeredPity) {
-        onFeedback('触发 40 点 T0 神级词条保底！请确认保留或替换', 'ok');
+        onFeedback('触发 40 点极品词条保底！请确认保留或替换', 'ok');
       }
     }
   };
@@ -184,13 +192,17 @@ export function GemForgeTab({
     Math.round((profile.stats.washPityPoints / WASH_PITY_THRESHOLD) * 100),
   );
   const nearCap = profile.gems.length > 230;
+  const activeWashDef = activeWashGem ? GEM_RARITY_MAP[activeWashGem.rarity] : null;
 
   return (
     <>
       {/* Inventory Header & Quick Synthesis / Batch Decompose */}
       <div className="df-card">
         <div className="df-card-header">
-          <h3 className="df-section-title">宝石工坊</h3>
+          <h3 className="df-section-title df-inline-icon">
+            <IconGem size={16} color="#38bdf8" />
+            <span>宝石工坊</span>
+          </h3>
           <span
             className={`df-pill ${nearCap ? 'df-pill--boss' : ''}`}
             style={
@@ -248,71 +260,98 @@ export function GemForgeTab({
               <button
                 key={item.rarity}
                 type="button"
-                className="df-btn df-btn--sm"
+                className="df-btn df-btn--sm df-decompose-btn"
                 style={{ borderColor: item.uids.length > 0 ? item.color : undefined }}
                 disabled={busy || item.uids.length === 0}
                 onClick={() => void handleDecompose(item.uids)}
               >
-                分解{item.label}({item.uids.length})
-                <div style={{ fontSize: 9, opacity: 0.85 }}>
-                  {item.gold > 0 ? `+${formatNumber(item.gold)}金` : `+${item.washStones}石`}
-                </div>
+                <span>
+                  分解{item.label}({item.uids.length})
+                </span>
+                <span className="df-decompose-yield">
+                  {item.gold > 0 ? (
+                    <>
+                      <IconGold size={9} color="#fbbf24" />
+                      <span>+{formatNumber(item.gold)}</span>
+                    </>
+                  ) : (
+                    <>
+                      <IconWashStone size={9} color="#c084fc" />
+                      <span>+{item.washStones}</span>
+                    </>
+                  )}
+                </span>
               </button>
             ))}
           </div>
         </div>
       </div>
 
-      {/* Conscientious Wash Bench */}
-      <div className="df-card" style={{ borderColor: 'rgba(192, 132, 252, 0.5)' }}>
+      {/* Energy Forge Chamber: Conscientious Wash Bench */}
+      <div className="df-card df-forge-chamber">
         <div className="df-card-header">
           <div>
-            <h3 className="df-section-title">🔮 良心洗练台</h3>
-            <div className="df-muted">仅橙/红洗练累加点数，满 40 点下一次橙/红必出 ★ T0 词条</div>
+            <h3 className="df-section-title df-inline-icon">
+              <IconForge size={17} color="#c084fc" />
+              <span>能量洗练锻造台</span>
+            </h3>
+            <div className="df-muted">仅橙/红宝石洗练累计进度，满 40 点下一次必出 ★ 极品词条</div>
           </div>
           <span className="df-pill df-pill--t0">
-            保底 {profile.stats.washPityPoints} / {WASH_PITY_THRESHOLD}
+            保底 {profile.stats.washPityPoints}/{WASH_PITY_THRESHOLD}
           </span>
         </div>
 
-        <div className="df-progress-track" aria-label="T0洗练保底进度">
-          <div className="df-progress-fill" style={{ width: `${pityPct}%` }} />
+        <div className="df-progress-track df-progress-track--luminous" aria-label="极品词条保底进度">
+          <div className="df-progress-fill df-progress-fill--forge" style={{ width: `${pityPct}%` }} />
         </div>
 
-        {activeWashGem ? (
-          <div className="df-card-header" style={{ marginTop: 2 }}>
-            <div>
-              <div style={{ fontSize: 12, fontWeight: 800 }}>
-                <span style={{ color: GEM_RARITY_MAP[activeWashGem.rarity].color }}>
-                  [{GEM_RARITY_MAP[activeWashGem.rarity].label}]
-                </span>{' '}
+        {activeWashGem && activeWashDef ? (
+          <div className="df-forge-slot-panel">
+            <div
+              className="df-forge-pedestal"
+              style={{
+                borderColor: activeWashDef.color,
+                boxShadow: `0 0 18px ${activeWashDef.color}44, inset 0 0 14px ${activeWashDef.color}28`,
+              }}
+            >
+              <IconGem size={24} color={activeWashDef.color} />
+            </div>
+
+            <div className="df-forge-slot-info">
+              <div className="df-forge-slot-title">
+                <span style={{ color: activeWashDef.color }}>[{activeWashDef.label}]</span>{' '}
                 {EQUIP_SLOT_MAP[activeWashGem.slot].name} · {getAffixLabel(activeWashGem.affixId)}{' '}
                 <span style={{ color: '#facc15' }}>
                   {formatAffixValue(activeWashGem.affixId, activeWashGem.value)}
                 </span>
               </div>
               <div className="df-muted">
-                消耗 {GEM_RARITY_MAP[activeWashGem.rarity].washStoneCost} 洗练石 ·{' '}
-                {GEM_RARITY_MAP[activeWashGem.rarity].countsTowardWashPity
-                  ? `保底 +${GEM_RARITY_MAP[activeWashGem.rarity].washStoneCost} 点`
+                消耗 {activeWashDef.washStoneCost} 洗练石 ·{' '}
+                {activeWashDef.countsTowardWashPity
+                  ? `保底 +${activeWashDef.washStoneCost} 点`
                   : '紫宝石不累加保底点数'}
               </div>
             </div>
+
             <button
               type="button"
-              className="df-btn df-btn--sm df-btn--purple"
+              className="df-btn df-btn--sm df-btn--purple df-inline-icon"
               disabled={
                 busy ||
                 pendingWash !== null ||
-                profile.currencies.washStones < GEM_RARITY_MAP[activeWashGem.rarity].washStoneCost
+                profile.currencies.washStones < activeWashDef.washStoneCost
               }
               onClick={() => void handleStartWash()}
             >
-              洗练 ({GEM_RARITY_MAP[activeWashGem.rarity].washStoneCost}石)
+              <IconWashStone size={13} color="#f5d0fe" />
+              <span>洗练({activeWashDef.washStoneCost})</span>
             </button>
           </div>
         ) : (
-          <div className="df-muted">拥有史诗 / 传说 / 神话宝石后可在此洗练词条</div>
+          <div className="df-forge-empty">
+            拥有史诗 / 传说 / 神话宝石后可置入能量槽洗练词条
+          </div>
         )}
       </div>
 
@@ -374,38 +413,54 @@ export function GemForgeTab({
             const isPending = pendingWash?.gemUid === gem.uid;
             const washable = rDef.washStoneCost > 0;
             const isSelected = activeWashGem?.uid === gem.uid;
+            const t0 = isT0Affix(gem.affixId);
 
             return (
               <div
                 key={gem.uid}
                 className={`df-gem-card ${isSelected ? 'df-gem-card--selected' : ''}`}
-                style={{ borderColor: rDef.color }}
+                style={{
+                  borderColor: rDef.color,
+                  boxShadow: isSelected
+                    ? undefined
+                    : `inset 0 0 18px ${rDef.color}1a`,
+                }}
               >
-                <div className="df-gem-head">
-                  <span style={{ fontSize: 11, fontWeight: 800, color: rDef.color }}>
-                    {rDef.label} · {EQUIP_SLOT_MAP[gem.slot].name}
-                  </span>
-                  <div style={{ display: 'flex', gap: 3 }}>
-                    {isT0Affix(gem.affixId) && <span className="df-pill df-pill--t0">★T0</span>}
-                    {isEquipped && <span className="df-pill df-pill--ok">已镶</span>}
-                  </div>
-                </div>
+                {t0 && <span className="df-t0-ribbon">★ 极品</span>}
 
-                <div style={{ fontSize: 12, fontWeight: 700 }}>
-                  {getAffixLabel(gem.affixId)}{' '}
-                  <span style={{ color: '#facc15' }}>
-                    {formatAffixValue(gem.affixId, gem.value)}
-                  </span>
+                <div className="df-gem-top-row">
+                  <div
+                    className="df-gem-totem"
+                    style={{
+                      borderColor: `${rDef.color}99`,
+                      boxShadow: `0 0 12px ${rDef.color}44`,
+                    }}
+                  >
+                    <IconGem size={20} color={rDef.color} />
+                  </div>
+                  <div className="df-gem-meta">
+                    <div className="df-gem-rarity-line" style={{ color: rDef.color }}>
+                      <span>
+                        {rDef.label} · {EQUIP_SLOT_MAP[gem.slot].name}
+                      </span>
+                      {isEquipped && <span className="df-pill df-pill--ok">已镶</span>}
+                    </div>
+                    <div className="df-gem-affix-line">{getAffixLabel(gem.affixId)}</div>
+                    <div className="df-gem-value-line">
+                      {formatAffixValue(gem.affixId, gem.value)}
+                    </div>
+                  </div>
                 </div>
 
                 <div className="df-gem-actions">
                   <button
                     type="button"
-                    className="df-mini-btn"
+                    className="df-mini-btn df-inline-icon"
                     disabled={busy}
                     onClick={() => void handleToggleLock(gem.uid)}
                   >
-                    {gem.locked ? '🔒 已锁' : '🔓 锁定'}
+                    <IconLock size={10} locked={gem.locked} color={gem.locked ? '#facc15' : '#94a3b8'} />
+                    <span>{gem.locked ? '已锁' : '锁定'}</span>
                   </button>
 
                   {washable && (
@@ -439,15 +494,18 @@ export function GemForgeTab({
         </div>
       )}
 
-      {/* Persistent Pending Wash Dual-Choice Modal (auto-restored from profile.pendingWash) */}
+      {/* Persistent Pending Wash Dual-Choice Modal */}
       {pendingWash && pendingGem && (
         <div className="df-modal-backdrop" role="dialog" aria-modal="true" aria-label="洗练结果确认">
           <div className="df-modal">
             <div className="df-card-header">
               <div>
-                <h3 className="df-section-title">🔮 洗练词条双选确认</h3>
+                <h3 className="df-section-title df-inline-icon">
+                  <IconForge size={17} color="#c084fc" />
+                  <span>洗练词条双选确认</span>
+                </h3>
                 <div className="df-muted">
-                  已持久化落盘，刷新不会丢失本次结果{lastTriggeredPity ? '（已触发 40 点 T0 保底！）' : ''}
+                  结果已自动保存，退出重进仍可继续选择{lastTriggeredPity ? '（已触发 40 点极品保底！）' : ''}
                 </div>
               </div>
               <span
@@ -474,8 +532,11 @@ export function GemForgeTab({
               </div>
 
               <div className="df-wash-box df-wash-box--new">
-                <span style={{ fontSize: 11, color: '#e9d5ff', fontWeight: 700 }}>
-                  洗练新词条 {isT0Affix(pendingWash.affixId) ? '· ★ T0 神级' : ''}
+                <span className="df-inline-icon" style={{ fontSize: 11, color: '#e9d5ff', fontWeight: 700 }}>
+                  {isT0Affix(pendingWash.affixId) && <IconSparkle size={12} color="#facc15" />}
+                  <span>
+                    洗练新词条 {isT0Affix(pendingWash.affixId) ? '· 极品' : ''}
+                  </span>
                 </span>
                 <div style={{ fontSize: 13, fontWeight: 800, color: '#fef08a' }}>
                   {getAffixLabel(pendingWash.affixId)}

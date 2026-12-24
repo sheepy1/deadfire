@@ -18,6 +18,16 @@ import {
   isT0Affix,
   type UiSoundKind,
 } from './format';
+import {
+  IconAttack,
+  IconBlueprint,
+  IconEquipSlot,
+  IconGem,
+  IconGold,
+  IconLock,
+  IconStar,
+  IconWall,
+} from './TacticalIcons';
 
 export interface EquipmentTabProps {
   profile: PlayerProfile;
@@ -119,50 +129,78 @@ export function EquipmentTab({
           profile.currencies.gold >= cost.gold &&
           profile.currencies.blueprints >= cost.blueprints;
         const unlockedSockets = equipUnlockedSockets(eq.level);
+        const lvPct = Math.min(100, Math.round((eq.level / MAX_EQUIP_LEVEL) * 100));
 
         return (
           <div key={slotDef.slot} className="df-card df-equip-card">
             <div className="df-equip-head">
-              <div>
-                <h3 className="df-section-title">
-                  {slotDef.name}{' '}
-                  <span style={{ color: '#facc15', fontSize: 12 }}>
-                    Lv.{eq.level}/{MAX_EQUIP_LEVEL}
-                  </span>
-                </h3>
-                <div className="df-equip-stats">
-                  {slotDef.atkPerLevel > 0 && (
-                    <span>
-                      攻击 +{slotDef.atkPerLevel * lvDelta}
-                      {!isMax && (
-                        <span style={{ color: '#4ade80' }}> (+{slotDef.atkPerLevel})</span>
-                      )}
-                    </span>
-                  )}
-                  {slotDef.wallHpPerLevel > 0 && (
-                    <span>
-                      城墙血 +{slotDef.wallHpPerLevel * lvDelta}
-                      {!isMax && (
-                        <span style={{ color: '#4ade80' }}> (+{slotDef.wallHpPerLevel})</span>
-                      )}
-                    </span>
-                  )}
+              <div className="df-equip-identity">
+                <div className="df-equip-icon-frame">
+                  <IconEquipSlot
+                    slot={slotDef.slot}
+                    size={22}
+                    color={slotDef.atkPerLevel > 0 ? '#fb923c' : '#38bdf8'}
+                  />
+                  <span className="df-equip-lv-chip">Lv.{eq.level}</span>
+                </div>
+                <div className="df-equip-info">
+                  <div className="df-equip-title-row">
+                    <h3 className="df-section-title">{slotDef.name}</h3>
+                    <span className="df-equip-lv-max">/{MAX_EQUIP_LEVEL}</span>
+                  </div>
+                  <div className="df-equip-stats">
+                    {slotDef.atkPerLevel > 0 && (
+                      <span className="df-inline-icon">
+                        <IconAttack size={11} color="#fb923c" />
+                        <span>
+                          攻击 +{slotDef.atkPerLevel * lvDelta}
+                          {!isMax && (
+                            <span className="df-stat-delta"> (+{slotDef.atkPerLevel})</span>
+                          )}
+                        </span>
+                      </span>
+                    )}
+                    {slotDef.wallHpPerLevel > 0 && (
+                      <span className="df-inline-icon">
+                        <IconWall size={11} color="#38bdf8" />
+                        <span>
+                          城墙 +{slotDef.wallHpPerLevel * lvDelta}
+                          {!isMax && (
+                            <span className="df-stat-delta"> (+{slotDef.wallHpPerLevel})</span>
+                          )}
+                        </span>
+                      </span>
+                    )}
+                  </div>
+                  <div className="df-equip-lv-bar">
+                    <div className="df-equip-lv-fill" style={{ width: `${lvPct}%` }} />
+                  </div>
                 </div>
               </div>
 
               <button
                 type="button"
-                className={`df-btn df-btn--sm ${canAfford ? 'df-btn--gold' : ''}`}
+                className={`df-btn df-btn--sm df-equip-up-btn ${canAfford ? 'df-btn--gold' : ''}`}
                 disabled={!canAfford || busy}
                 onClick={() => void handleUpgrade(slotDef.slot)}
               >
-                {isMax
-                  ? '已满级'
-                  : `强化 · ${formatNumber(cost.gold)}金 ${cost.blueprints}图`}
+                {isMax ? (
+                  '已满级'
+                ) : (
+                  <>
+                    <span className="df-equip-up-label">强化</span>
+                    <span className="df-equip-up-cost">
+                      <IconGold size={10} color="#fbbf24" />
+                      <span>{formatNumber(cost.gold)}</span>
+                      <IconBlueprint size={10} color="#93c5fd" />
+                      <span>{cost.blueprints}</span>
+                    </span>
+                  </>
+                )}
               </button>
             </div>
 
-            {/* 5 Gem Sockets */}
+            {/* 5 Luminous Diamond-Framed Gem Sockets */}
             <div className="df-socket-row">
               {eq.sockets.map((uid, idx) => {
                 const unlocked = idx < unlockedSockets;
@@ -179,7 +217,9 @@ export function EquipmentTab({
                       className="df-socket-btn df-socket-btn--locked"
                       title={`Lv.${SOCKET_UNLOCK_LEVELS[idx]} 解锁`}
                     >
-                      <span>🔒</span>
+                      <span className="df-socket-diamond df-socket-diamond--locked">
+                        <IconLock size={11} color="#475569" />
+                      </span>
                       <span className="df-socket-affix">Lv.{SOCKET_UNLOCK_LEVELS[idx]}</span>
                     </button>
                   );
@@ -189,8 +229,15 @@ export function EquipmentTab({
                   <button
                     key={idx}
                     type="button"
-                    className={`df-socket-btn ${gem ? 'df-socket-btn--filled' : ''}`}
-                    style={rarityDef ? { borderColor: rarityDef.color } : undefined}
+                    className={`df-socket-btn ${gem ? `df-socket-btn--filled df-socket-rarity--${gem.rarity}` : 'df-socket-btn--empty'}`}
+                    style={
+                      rarityDef
+                        ? {
+                            borderColor: rarityDef.color,
+                            boxShadow: `inset 0 0 14px ${rarityDef.color}33, 0 0 8px ${rarityDef.color}28`,
+                          }
+                        : undefined
+                    }
                     onClick={() => {
                       onPlayUiSound?.('click');
                       setPicker({ slot: slotDef.slot, socketIndex: idx });
@@ -198,8 +245,21 @@ export function EquipmentTab({
                   >
                     {gem && rarityDef ? (
                       <>
+                        {t0 && (
+                          <span className="df-socket-t0-dot" title="极品词条">
+                            <IconStar size={8} color="#fef08a" />
+                          </span>
+                        )}
+                        <span
+                          className="df-socket-diamond df-socket-diamond--lit"
+                          style={{
+                            borderColor: rarityDef.color,
+                            boxShadow: `0 0 8px ${rarityDef.color}88`,
+                          }}
+                        >
+                          <IconGem size={13} color={rarityDef.color} />
+                        </span>
                         <span className="df-socket-affix" style={{ color: rarityDef.color }}>
-                          {t0 ? '★' : ''}
                           {getAffixLabel(gem.affixId)}
                         </span>
                         <span className="df-socket-val">
@@ -208,7 +268,7 @@ export function EquipmentTab({
                       </>
                     ) : (
                       <>
-                        <span style={{ fontSize: 14 }}>+</span>
+                        <span className="df-socket-diamond df-socket-diamond--empty">+</span>
                         <span className="df-socket-affix">孔位 {idx + 1}</span>
                       </>
                     )}
@@ -247,9 +307,16 @@ export function EquipmentTab({
             </div>
 
             {activeCurrentGem && (
-              <div className="df-card" style={{ padding: 8 }}>
+              <div
+                className="df-card"
+                style={{
+                  padding: 8,
+                  borderColor: GEM_RARITY_MAP[activeCurrentGem.rarity].color,
+                }}
+              >
                 <div className="df-card-header">
-                  <div>
+                  <div className="df-inline-icon">
+                    <IconGem size={16} color={GEM_RARITY_MAP[activeCurrentGem.rarity].color} />
                     <span
                       style={{
                         color: GEM_RARITY_MAP[activeCurrentGem.rarity].color,
@@ -289,29 +356,33 @@ export function EquipmentTab({
                       className="df-gem-card"
                       style={{
                         borderColor: rarityDef.color,
+                        boxShadow: `inset 0 0 18px ${rarityDef.color}1a`,
                         opacity: duplicateAffix ? 0.52 : 1,
                       }}
                     >
-                      <div className="df-gem-head">
-                        <span
+                      {t0 && <span className="df-t0-ribbon">★ 极品</span>}
+                      <div className="df-gem-top-row">
+                        <div
+                          className="df-gem-totem"
                           style={{
-                            fontSize: 11,
-                            fontWeight: 800,
-                            color: rarityDef.color,
+                            borderColor: `${rarityDef.color}88`,
+                            boxShadow: `0 0 12px ${rarityDef.color}44`,
                           }}
                         >
-                          {rarityDef.label}
-                        </span>
-                        <div style={{ display: 'flex', gap: 3 }}>
-                          {t0 && <span className="df-pill df-pill--t0">★ T0</span>}
-                          {gem.locked && <span className="df-pill">🔒</span>}
+                          <IconGem size={19} color={rarityDef.color} />
                         </div>
-                      </div>
-                      <div style={{ fontSize: 12, fontWeight: 700 }}>
-                        {getAffixLabel(gem.affixId)}{' '}
-                        <span style={{ color: '#facc15' }}>
-                          {formatAffixValue(gem.affixId, gem.value)}
-                        </span>
+                        <div className="df-gem-meta">
+                          <div className="df-gem-rarity-line" style={{ color: rarityDef.color }}>
+                            <span>{rarityDef.label}</span>
+                            {gem.locked && <IconLock size={10} color="#94a3b8" />}
+                          </div>
+                          <div className="df-gem-affix-line">
+                            {getAffixLabel(gem.affixId)}
+                          </div>
+                          <div className="df-gem-value-line">
+                            {formatAffixValue(gem.affixId, gem.value)}
+                          </div>
+                        </div>
                       </div>
                       <button
                         type="button"

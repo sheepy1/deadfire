@@ -9,6 +9,17 @@ import {
 } from '../../data';
 import type { ActiveSkillState, BattleSnapshot } from '../../engine/types';
 import {
+  IconElement,
+  IconPause,
+  IconPlay,
+  IconShield,
+  IconSkull,
+  IconSoundOff,
+  IconSoundOn,
+  IconSweep,
+  IconWall,
+} from '../lobby/TacticalIcons';
+import {
   ELEMENT_VISUALS,
   formatCompact,
   formatDuration,
@@ -76,7 +87,7 @@ export function BattleHud({
 
   return (
     <div className="df-battle-overlay" data-testid="battle-hud">
-      {/* Top Compact Status Stack */}
+      {/* Top Compact Military HUD Stack */}
       <div className="df-hud-top-stack">
         <div className="df-hud-top-bar">
           <div className="df-hud-stage-block">
@@ -88,7 +99,7 @@ export function BattleHud({
                   ? '无尽尸潮'
                   : `第 ${snapshot.stageId} 关`}
               </span>
-              <span>
+              <span className="df-hud-wave-text">
                 {snapshot.mode === 'endless'
                   ? `第 ${snapshot.wave} 波`
                   : `波次 ${snapshot.wave}/${snapshot.totalWaves}${stageDef ? ` · ${stageDef.name}` : ''}`}
@@ -96,7 +107,7 @@ export function BattleHud({
             </div>
             <div className="df-hud-dps-row">
               <span>
-                DPS <strong className="df-hud-dps-val">{formatCompact(snapshot.currentDps)}</strong>
+                秒伤 <strong className="df-hud-dps-val">{formatCompact(snapshot.currentDps)}</strong>
               </span>
               <span>
                 峰值 <strong className="df-hud-peak-val">{formatCompact(snapshot.peakDps)}</strong>
@@ -122,7 +133,7 @@ export function BattleHud({
               aria-label={muted ? '取消静音' : '静音'}
               data-testid="hud-mute-btn"
             >
-              {muted ? '🔇' : '🔊'}
+              {muted ? <IconSoundOff size={15} /> : <IconSoundOn size={15} />}
             </button>
             <button
               type="button"
@@ -131,7 +142,7 @@ export function BattleHud({
               aria-label={paused ? '继续战斗' : '暂停战斗'}
               data-testid="hud-pause-btn"
             >
-              {paused ? '▶' : '⏸'}
+              {paused ? <IconPlay size={14} /> : <IconPause size={14} />}
             </button>
           </div>
         </div>
@@ -152,8 +163,11 @@ export function BattleHud({
           <div className="df-boss-bar-wrap" data-testid="hud-boss-bar">
             <div className="df-boss-bar-head">
               <span className="df-boss-name">
-                <span className="df-boss-tag">BOSS</span>
-                {boss.name}
+                <span className="df-boss-tag">
+                  <IconSkull size={10} color="#ffffff" />
+                  <span>BOSS</span>
+                </span>
+                <span>{boss.name}</span>
               </span>
               <span className="df-boss-hp-text">
                 {formatCompact(boss.hp)} / {formatCompact(boss.maxHp)}
@@ -165,7 +179,8 @@ export function BattleHud({
             {boss.shieldHp > 0 && boss.maxShieldHp > 0 && (
               <div className="df-boss-shield-row" data-testid="hud-boss-shield">
                 <span className="df-boss-shield-label">
-                  ❄ 寒霜护盾 {formatCompact(boss.shieldHp)}
+                  <IconElement element="ice" size={11} color="#7dd3fc" />
+                  <span>寒霜护盾 {formatCompact(boss.shieldHp)}</span>
                 </span>
                 <div className="df-boss-shield-track">
                   <div
@@ -186,10 +201,9 @@ export function BattleHud({
           <div className="df-synergy-strip" data-testid="hud-synergy-strip">
             {snapshot.synergiesTriggered.map((synId: SynergyId) => {
               const syn = SYNERGY_MAP[synId];
-              const vis = syn ? ELEMENT_VISUALS[syn.element] : ELEMENT_VISUALS.energy;
               return (
                 <span key={synId} className="df-synergy-chip" title={syn?.description}>
-                  <span>{vis.glyph}</span>
+                  <IconElement element={syn?.element ?? 'energy'} size={12} />
                   <span>{syn?.name ?? synId}</span>
                 </span>
               );
@@ -207,8 +221,12 @@ export function BattleHud({
               className={`df-wall-bar-fill ${wallToneClass}`}
               style={{ width: `${wallPct}%` }}
             />
+            <div className="df-wall-bar-ticks" aria-hidden="true" />
             <div className="df-wall-bar-label">
-              <span>防线城墙</span>
+              <span className="df-wall-title-inline">
+                <IconWall size={12} color="#ffffff" />
+                <span>防线城墙</span>
+              </span>
               <span>
                 {Math.max(0, Math.ceil(snapshot.wallHp))} / {Math.ceil(snapshot.maxWallHp)}
               </span>
@@ -222,7 +240,8 @@ export function BattleHud({
                 title={`免疫前 ${snapshot.wallImmuneHitsLeft} 次城墙伤害`}
                 data-testid="hud-immune-badge"
               >
-                🛡×{snapshot.wallImmuneHitsLeft}
+                <IconShield size={11} color="#7dd3fc" />
+                <span>×{snapshot.wallImmuneHitsLeft}</span>
               </span>
             )}
             {snapshot.wallInvulnSec > 0 && (
@@ -241,7 +260,14 @@ export function BattleHud({
               }
               data-testid="hud-pulse-badge"
             >
-              {snapshot.pulseAvailable ? '⚡脉冲待命' : '脉冲已用'}
+              {snapshot.pulseAvailable ? (
+                <>
+                  <IconSweep size={11} color="#5eead4" />
+                  <span>脉冲待命</span>
+                </>
+              ) : (
+                <span>脉冲已用</span>
+              )}
             </span>
           </div>
         </div>
@@ -252,12 +278,14 @@ export function BattleHud({
             if (!slot) {
               return (
                 <div key={`empty-${idx}`} className="df-skill-slot is-empty">
-                  槽位 {idx + 1}
+                  <span className="df-skill-empty-idx">0{idx + 1}</span>
+                  <span>待装配</span>
                 </div>
               );
             }
             const def = ACTIVE_SKILL_MAP[slot.skillId as ActiveSkillId];
-            const vis = def ? ELEMENT_VISUALS[def.element] : ELEMENT_VISUALS.physical;
+            const elem = def?.element ?? 'physical';
+            const vis = ELEMENT_VISUALS[elem];
             const cdRatio =
               slot.cooldownTotal > 0
                 ? Math.max(0, Math.min(1, slot.cooldownRemaining / slot.cooldownTotal))
@@ -267,17 +295,20 @@ export function BattleHud({
             return (
               <div
                 key={slot.skillId}
-                className={`df-skill-slot ${!onCd ? 'is-ready' : ''}`}
+                className={`df-skill-slot ${!onCd ? 'is-ready' : 'is-cooling'}`}
                 style={{
                   borderColor: onCd ? 'rgba(71, 85, 105, 0.55)' : vis.border,
+                  boxShadow: onCd
+                    ? undefined
+                    : `0 0 12px ${vis.color}38, inset 0 0 14px ${vis.color}24`,
                   background: onCd
-                    ? 'rgba(15, 23, 38, 0.9)'
-                    : `linear-gradient(180deg, ${vis.bg} 0%, rgba(15, 23, 38, 0.92) 100%)`,
+                    ? 'rgba(11, 17, 29, 0.92)'
+                    : `linear-gradient(180deg, ${vis.bg} 0%, rgba(11, 17, 29, 0.95) 100%)`,
                 }}
               >
                 <span className="df-skill-slot-rank">{slot.rank}阶</span>
-                <span className="df-skill-slot-glyph" style={{ color: vis.color }}>
-                  {vis.glyph}
+                <span className="df-skill-slot-glyph">
+                  <IconElement element={elem} size={18} color={vis.color} />
                 </span>
                 <span className="df-skill-slot-name">{def?.name ?? slot.skillId}</span>
                 {onCd && (
@@ -309,7 +340,7 @@ export function BattleHud({
                 <div className="df-stat-box-val">{formatDuration(snapshot.elapsedSec)}</div>
               </div>
               <div className="df-stat-box">
-                <div className="df-stat-box-label">峰值 DPS</div>
+                <div className="df-stat-box-label">峰值秒伤</div>
                 <div className="df-stat-box-val">{formatCompact(snapshot.peakDps)}</div>
               </div>
               <div className="df-stat-box">
