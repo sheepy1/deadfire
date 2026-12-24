@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useMemo, useState, type CSSProperties } from 'react';
 import {
   ACTIVE_SKILL_MAP,
   BASE_STATS,
@@ -8,7 +8,9 @@ import {
   type SynergyId,
 } from '../../data';
 import type { ActiveSkillState, BattleSnapshot } from '../../engine/types';
+import { skillIconUrl } from '../../scene/atlasManifest';
 import {
+  IconCardGlyph,
   IconElement,
   IconPause,
   IconPlay,
@@ -25,6 +27,7 @@ import {
   formatDuration,
   resolveCardInfo,
 } from './battleMeta';
+import { resolveCardSkillIcon, resolveSynergySkillIcon } from './SkillPickerModal';
 import './battle.css';
 
 export interface BattleHudProps {
@@ -55,6 +58,11 @@ export function BattleHud({
   onRestart,
   onRetreat,
 }: BattleHudProps) {
+  const [failedSrcs, setFailedSrcs] = useState<Record<string, true>>({});
+  const markFailed = (src: string) => {
+    setFailedSrcs((prev) => (prev[src] ? prev : { ...prev, [src]: true }));
+  };
+
   const stageDef = STAGE_MAP[snapshot.stageId];
   const wallRatio = snapshot.maxWallHp > 0 ? snapshot.wallHp / snapshot.maxWallHp : 0;
   const wallPct = clampPct(wallRatio);
@@ -201,9 +209,20 @@ export function BattleHud({
           <div className="df-synergy-strip" data-testid="hud-synergy-strip">
             {snapshot.synergiesTriggered.map((synId: SynergyId) => {
               const syn = SYNERGY_MAP[synId];
+              const synSrc = skillIconUrl(resolveSynergySkillIcon(synId));
+              const showSynArt = !failedSrcs[synSrc];
               return (
                 <span key={synId} className="df-synergy-chip" title={syn?.description}>
-                  <IconElement element={syn?.element ?? 'energy'} size={12} />
+                  {showSynArt ? (
+                    <img
+                      src={synSrc}
+                      alt=""
+                      className="df-synergy-chip-icon"
+                      onError={() => markFailed(synSrc)}
+                    />
+                  ) : (
+                    <IconElement element={syn?.element ?? 'energy'} size={12} />
+                  )}
                   <span>{syn?.name ?? synId}</span>
                 </span>
               );
@@ -283,7 +302,8 @@ export function BattleHud({
                 </div>
               );
             }
-            const def = ACTIVE_SKILL_MAP[slot.skillId as ActiveSkillId];
+            const skillId = slot.skillId as ActiveSkillId;
+            const def = ACTIVE_SKILL_MAP[skillId];
             const elem = def?.element ?? 'physical';
             const vis = ELEMENT_VISUALS[elem];
             const cdRatio =
@@ -291,25 +311,39 @@ export function BattleHud({
                 ? Math.max(0, Math.min(1, slot.cooldownRemaining / slot.cooldownTotal))
                 : 0;
             const onCd = slot.cooldownRemaining > 0.05;
+            const iconSrc = skillIconUrl(skillId);
+            const showArt = !failedSrcs[iconSrc];
+            const slotStyle = {
+              '--slot-color': vis.color,
+              '--slot-border': vis.border,
+              '--slot-bg': vis.bg,
+              '--slot-glow-lo': `${vis.color}36`,
+              '--slot-glow-hi': `${vis.color}88`,
+              '--slot-inset': `${vis.color}2e`,
+            } as CSSProperties;
 
             return (
               <div
                 key={slot.skillId}
-                className={`df-skill-slot ${!onCd ? 'is-ready' : 'is-cooling'}`}
-                style={{
-                  borderColor: onCd ? 'rgba(71, 85, 105, 0.55)' : vis.border,
-                  boxShadow: onCd
-                    ? undefined
-                    : `0 0 12px ${vis.color}38, inset 0 0 14px ${vis.color}24`,
-                  background: onCd
-                    ? 'rgba(11, 17, 29, 0.92)'
-                    : `linear-gradient(180deg, ${vis.bg} 0%, rgba(11, 17, 29, 0.95) 100%)`,
-                }}
+                className={`df-skill-slot ${!onCd ? 'is-ready' : 'is-cooling'} ${showArt ? 'has-art' : ''}`}
+                style={slotStyle}
               >
+                <div className="df-skill-slot-art-wrap">
+                  {showArt ? (
+                    <img
+                      src={iconSrc}
+                      alt={def?.name ?? slot.skillId}
+                      className="df-skill-slot-img"
+                      onError={() => markFailed(iconSrc)}
+                    />
+                  ) : (
+                    <span className="df-skill-slot-fallback">
+                      <IconElement element={elem} size={22} color={vis.color} />
+                    </span>
+                  )}
+                </div>
+                <span className="df-skill-slot-bevel" aria-hidden="true" />
                 <span className="df-skill-slot-rank">{slot.rank}阶</span>
-                <span className="df-skill-slot-glyph">
-                  <IconElement element={elem} size={18} color={vis.color} />
-                </span>
                 <span className="df-skill-slot-name">{def?.name ?? slot.skillId}</span>
                 {onCd && (
                   <>
@@ -359,12 +393,45 @@ export function BattleHud({
                     尚未选择局内升级卡牌
                   </span>
                 ) : (
-                  pickedList.map((card) => (
-                    <span key={card.id} className={`df-picked-chip rarity-${card.rarity}`}>
-                      <span>{card.name}</span>
-                      {card.count > 1 && <strong>×{card.count}</strong>}
-                    </span>
-                  ))
+                  pickedList.map((card) => {
+                    const iconId = resolveCardSkillIcon(card.id);
+                    const iconSrc = iconId ? skillIconUrl(iconId) : null;
+                    const showArt = Boolean(iconSrc && !failedSrcs[iconSrc]);
+                    const elemVis = card.element ? ELEMENT_VISUALS[card.element] : null;
+                    const glyph = IconCardGlyph({ cardId: card.id, size: 12 });
+
+                    return (
+                      <span key={card.id} className={`df-picked-chip rarity-${card.rarity}`}>
+                        <span
+                          className={`df-picked-chip-badge rarity-${card.rarity}`}
+                          style={
+                            !showArt && elemVis
+                              ? { borderColor: elemVis.border, background: elemVis.bg }
+                              : undefined
+                          }
+                        >
+                          {showArt && iconSrc ? (
+                            <img
+                              src={iconSrc}
+                              alt=""
+                              className="df-picked-chip-img"
+                              onError={() => markFailed(iconSrc)}
+                            />
+                          ) : glyph ? (
+                            glyph
+                          ) : (
+                            <IconElement
+                              element={card.element ?? 'physical'}
+                              size={11}
+                              color={elemVis?.color ?? '#cbd5e1'}
+                            />
+                          )}
+                        </span>
+                        <span className="df-picked-chip-name">{card.name}</span>
+                        {card.count > 1 && <strong className="df-picked-chip-count">×{card.count}</strong>}
+                      </span>
+                    );
+                  })
                 )}
               </div>
             </div>

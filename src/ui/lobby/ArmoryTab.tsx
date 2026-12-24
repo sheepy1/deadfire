@@ -13,6 +13,7 @@ import {
 } from '../../data';
 import type { PlayerProfile } from '../../meta';
 import type { MetaCommand, MetaDispatchResult } from '../../platform/metaGateway';
+import { portraitUrl } from '../../scene/atlasManifest';
 import { formatNumber, type UiSoundKind } from './format';
 import {
   IconCheck,
@@ -206,7 +207,7 @@ export function ArmoryTab({
                     <IconDrone size={30} color={core.accentColor} />
                   </div>
                   <img
-                    src={`/assets/portraits/${core.id}.webp`}
+                    src={portraitUrl(core.id)}
                     alt={core.name}
                     className="df-portrait-img df-pet-float"
                     onError={(e) => {
@@ -285,7 +286,7 @@ export function ArmoryTab({
                     <IconRifle size={30} color={skin.accentColor} />
                   </div>
                   <img
-                    src={`/assets/portraits/hero_${skin.id}.webp`}
+                    src={portraitUrl(`hero_${skin.id}`)}
                     alt={skin.name}
                     className="df-portrait-img df-hero-portrait"
                     onError={(e) => {

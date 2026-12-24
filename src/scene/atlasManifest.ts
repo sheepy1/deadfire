@@ -1,15 +1,43 @@
 import type { BossId, CoreId, GunSkinId, MonsterId } from '../data';
+import { ASSET_VERSION } from './assetVersion';
 
-export const ATLAS_JSON_URL = '/assets/battle-atlas.json';
-export const ATLAS_WEBP_URL = '/assets/battle-atlas.webp';
-export const HERO_BANNER_URL = '/assets/hero-banner.webp';
+const vq = () => `?v=${ASSET_VERSION}`;
+
+export const ATLAS_JSON_URL = `/assets/battle-atlas.json${vq()}`;
+export const ATLAS_WEBP_URL = `/assets/battle-atlas.webp${vq()}`;
+export const HERO_BANNER_URL = `/assets/hero-banner.webp${vq()}`;
 
 export function chapterBgUrl(chapterId: 1 | 2 | 3 | 4): string {
-  return `/assets/bg-ch${chapterId}.webp`;
+  return `/assets/bg-ch${chapterId}.webp${vq()}`;
 }
 
 export function portraitUrl(id: string): string {
-  return `/assets/portraits/${id}.webp`;
+  return `/assets/portraits/${id}.webp${vq()}`;
+}
+
+export type SkillIconId =
+  | 'thermobaric'
+  | 'dry_ice'
+  | 'emp_strike'
+  | 'beam_ray'
+  | 'cyclone'
+  | 'armored_car'
+  | 'drone_strike'
+  | 'gun';
+
+export const SKILL_ICON_IDS: readonly SkillIconId[] = [
+  'thermobaric',
+  'dry_ice',
+  'emp_strike',
+  'beam_ray',
+  'cyclone',
+  'armored_car',
+  'drone_strike',
+  'gun',
+];
+
+export function skillIconUrl(id: SkillIconId): string {
+  return `/assets/icons/skill_${id}.webp${vq()}`;
 }
 
 export const MONSTER_IDS: readonly MonsterId[] = [
@@ -63,6 +91,9 @@ export const ARC_FRAMES = ['arc_0', 'arc_1', 'arc_2'] as const;
 export const LAVA_ORB_FRAMES = ['lava_orb_0', 'lava_orb_1'] as const;
 export const DRONE_FRAMES = ['veh_drone_0', 'veh_drone_1'] as const;
 export const MUZZLE_FLASH_FRAMES = ['muzzle_flash_0', 'muzzle_flash_1'] as const;
+export const CYCLONE_FRAMES = ['haz_cyclone', 'haz_cyclone_1'] as const;
+export const FIRE_TORNADO_FRAMES = ['haz_fire_tornado', 'haz_fire_tornado_1'] as const;
+export const BLIZZARD_VORTEX_FRAMES = ['haz_blizzard_vortex', 'haz_blizzard_vortex_1'] as const;
 
 export const REQUIRED_STATIC_FRAMES = [
   'turret_base',
@@ -91,8 +122,11 @@ export const REQUIRED_STATIC_FRAMES = [
   'proj_enemy_spit',
   'proj_enemy_volt',
   'haz_cyclone',
+  'haz_cyclone_1',
   'haz_fire_tornado',
+  'haz_fire_tornado_1',
   'haz_blizzard_vortex',
+  'haz_blizzard_vortex_1',
   'haz_fire_zone',
   'haz_scorched_trail',
   'haz_cryo_mist',
@@ -111,6 +145,7 @@ export const REQUIRED_STATIC_FRAMES = [
   'focus_reticle',
   'fx_ring_shockwave',
   'fx_explosion_glow',
+  'fx_emp_pillar',
   'fx_decal_scorch',
   'fx_decal_frost',
   'fx_shell_casing',

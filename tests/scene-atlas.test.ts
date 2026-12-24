@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,6 +18,18 @@ import {
   formatDamageNumber,
   type EnemyHitEvent,
 } from '../src/scene';
+import { ASSET_VERSION } from '../src/scene/assetVersion';
+import {
+  ATLAS_JSON_URL,
+  BLIZZARD_VORTEX_FRAMES,
+  CYCLONE_FRAMES,
+  FIRE_TORNADO_FRAMES,
+  HERO_BANNER_URL,
+  SKILL_ICON_IDS,
+  chapterBgUrl,
+  portraitUrl,
+  skillIconUrl,
+} from '../src/scene/atlasManifest';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ASSETS_DIR = path.resolve(__dirname, '..', 'public', 'assets');
@@ -24,6 +37,7 @@ const ASSETS_DIR = path.resolve(__dirname, '..', 'public', 'assets');
 interface AtlasFrameEntry {
   frame: { x: number; y: number; w: number; h: number };
   sourceSize: { w: number; h: number };
+  anchor?: { x: number; y: number };
 }
 
 interface AtlasJson {
@@ -46,12 +60,25 @@ function isValidWebpHeader(buf: Buffer): boolean {
 }
 
 describe('Battle Atlas & Chapter Backgrounds', () => {
-  it('contains all required frames, 10 monsters x4, 4 bosses x4, 4 gun skins, 3 arcs, wall 3-state, and non-overlapping rects', async () => {
+  it('contains all required frames, 10 monsters x4, 4 bosses x4, 4 gun skins, 3 arcs, wall 3-state, upright tornadoes, EMP pillar, content-hash cache-busting, and non-overlapping rects', async () => {
     const raw = await readFile(path.join(ASSETS_DIR, 'battle-atlas.json'), 'utf8');
     const atlas = JSON.parse(raw) as AtlasJson;
+    const atlasWebpBuf = await readFile(path.join(ASSETS_DIR, 'battle-atlas.webp'));
+    const expectedHash = createHash('sha256').update(atlasWebpBuf).digest('hex').slice(0, 8);
 
-    expect(atlas.meta.image).toBe('battle-atlas.webp');
+    expect(ASSET_VERSION).toMatch(/^[0-9a-f]{8}$/);
+    expect(ASSET_VERSION).toBe(expectedHash);
+    expect(atlas.meta.image).toBe(`battle-atlas.webp?v=${ASSET_VERSION}`);
     expect(atlas.meta.size).toEqual({ w: 2048, h: 2048 });
+    expect(ATLAS_JSON_URL).toBe(`/assets/battle-atlas.json?v=${ASSET_VERSION}`);
+    expect(HERO_BANNER_URL).toBe(`/assets/hero-banner.webp?v=${ASSET_VERSION}`);
+    expect(chapterBgUrl(1)).toBe(`/assets/bg-ch1.webp?v=${ASSET_VERSION}`);
+    expect(portraitUrl('hero_standard_rifle')).toBe(
+      `/assets/portraits/hero_standard_rifle.webp?v=${ASSET_VERSION}`,
+    );
+    expect(skillIconUrl('thermobaric')).toBe(
+      `/assets/icons/skill_thermobaric.webp?v=${ASSET_VERSION}`,
+    );
 
     // Check every required frame exists and fits inside 2048x2048
     for (const frameName of ALL_REQUIRED_ATLAS_FRAMES) {
@@ -73,10 +100,35 @@ describe('Battle Atlas & Chapter Backgrounds', () => {
     expect(CORE_PET_IDS).toHaveLength(4);
     expect(ARC_FRAMES).toHaveLength(3);
     expect(WALL_STATE_FRAMES).toHaveLength(3);
+    expect(CYCLONE_FRAMES).toEqual(['haz_cyclone', 'haz_cyclone_1']);
+    expect(FIRE_TORNADO_FRAMES).toEqual(['haz_fire_tornado', 'haz_fire_tornado_1']);
+    expect(BLIZZARD_VORTEX_FRAMES).toEqual(['haz_blizzard_vortex', 'haz_blizzard_vortex_1']);
     expect(atlas.frames['fx_glow_soft']).toBeDefined();
     expect(atlas.frames['fx_decal_scorch']).toBeDefined();
     expect(atlas.frames['fx_decal_frost']).toBeDefined();
     expect(atlas.frames['fx_shell_casing']).toBeDefined();
+
+    // Verify upgraded VFX dimensions & anchors
+    for (const name of [...CYCLONE_FRAMES, ...FIRE_TORNADO_FRAMES, ...BLIZZARD_VORTEX_FRAMES]) {
+      expect(atlas.frames[name]?.sourceSize).toEqual({ w: 184, h: 208 });
+      expect(atlas.frames[name]?.anchor).toEqual({ x: 0.5, y: 0.86 });
+    }
+    expect(atlas.frames['fx_explosion_glow']?.sourceSize).toEqual({ w: 196, h: 196 });
+    expect(atlas.frames['fx_emp_pillar']?.sourceSize).toEqual({ w: 120, h: 340 });
+    expect(atlas.frames['proj_dry_ice']?.sourceSize).toEqual({ w: 56, h: 116 });
+    expect(atlas.frames['proj_thermobaric']?.sourceSize).toEqual({ w: 56, h: 116 });
+    for (const bullet of [
+      'proj_bullet_physical',
+      'proj_bullet_fire',
+      'proj_bullet_ice',
+      'proj_bullet_electric',
+      'proj_bullet_gatling',
+      'proj_bullet_pulse',
+      'proj_bullet_frostfire',
+      'proj_bullet_split',
+    ]) {
+      expect(atlas.frames[bullet]?.sourceSize).toEqual({ w: 22, h: 92 });
+    }
 
     for (const id of [...MONSTER_IDS, ...BOSS_IDS]) {
       expect(atlas.animations[id], `missing animation group ${id}`).toEqual([
@@ -88,6 +140,12 @@ describe('Battle Atlas & Chapter Backgrounds', () => {
     }
     expect(atlas.animations['lava_orb']).toEqual(['lava_orb_0', 'lava_orb_1']);
     expect(atlas.animations['arc']).toEqual(['arc_0', 'arc_1', 'arc_2']);
+    expect(atlas.animations['haz_cyclone']).toEqual(['haz_cyclone', 'haz_cyclone_1']);
+    expect(atlas.animations['haz_fire_tornado']).toEqual(['haz_fire_tornado', 'haz_fire_tornado_1']);
+    expect(atlas.animations['haz_blizzard_vortex']).toEqual([
+      'haz_blizzard_vortex',
+      'haz_blizzard_vortex_1',
+    ]);
 
     // Verify no packed rects overlap
     const rects = Object.entries(atlas.frames).map(([name, e]) => ({ name, ...e.frame }));
@@ -102,7 +160,7 @@ describe('Battle Atlas & Chapter Backgrounds', () => {
     }
   });
 
-  it('has valid WebP images for atlas, 4 chapters, hero-banner, and 8 L2 portraits, respecting the <= 1.35 MB L1 target', async () => {
+  it('has valid WebP images for atlas, 4 chapters, hero-banner, 8 L2 portraits, and 8 L2 skill icons, respecting the <= 1.35 MB L1 target', async () => {
     const webpFiles = [
       'battle-atlas.webp',
       'bg-ch1.webp',
@@ -121,6 +179,14 @@ describe('Battle Atlas & Chapter Backgrounds', () => {
       const buf = await readFile(path.join(ASSETS_DIR, 'portraits', `${id}.webp`));
       expect(isValidWebpHeader(buf), `portraits/${id}.webp must be valid WebP`).toBe(true);
       expect(buf.byteLength).toBeGreaterThan(1024);
+    }
+
+    expect(SKILL_ICON_IDS).toHaveLength(8);
+    for (const id of SKILL_ICON_IDS) {
+      const buf = await readFile(path.join(ASSETS_DIR, 'icons', `skill_${id}.webp`));
+      expect(isValidWebpHeader(buf), `icons/skill_${id}.webp must be valid WebP`).toBe(true);
+      expect(buf.byteLength).toBeGreaterThan(1024);
+      expect(buf.byteLength).toBeLessThanOrEqual(20 * 1024);
     }
 
     const atlasWebpSize = (await stat(path.join(ASSETS_DIR, 'battle-atlas.webp'))).size;

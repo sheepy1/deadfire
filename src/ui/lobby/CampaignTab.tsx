@@ -13,6 +13,7 @@ import {
 import type { BattleMode } from '../../engine/types';
 import { DAILY_FREE_SWEEP_LIMIT, type PlayerProfile, type SweepOutcomeData } from '../../meta';
 import type { MetaCommand, MetaDispatchResult } from '../../platform/metaGateway';
+import { HERO_BANNER_URL, portraitUrl } from '../../scene/atlasManifest';
 import { formatNumber, getDailySweepsLeft, type UiSoundKind } from './format';
 import {
   IconCoreModule,
@@ -132,7 +133,7 @@ export function CampaignTab({
       {/* Immersive Hero Stage Showcase Banner */}
       <section className="df-hero-stage" aria-label="当前出征战场预览">
         <img
-          src="/assets/hero-banner.webp"
+          src={HERO_BANNER_URL}
           alt="末日开火先锋官出征"
           className="df-hero-stage-img"
           onError={(e) => {
@@ -188,7 +189,7 @@ export function CampaignTab({
               <div className="df-loadout-mini-avatar">
                 <IconRifle size={14} color={equippedSkin.accentColor} />
                 <img
-                  src={`/assets/portraits/hero_${equippedSkin.id}.webp`}
+                  src={portraitUrl(`hero_${equippedSkin.id}`)}
                   alt={equippedSkin.name}
                   className="df-loadout-mini-img"
                   onError={(e) => {
@@ -215,7 +216,7 @@ export function CampaignTab({
                 <IconDrone size={14} color={equippedCore?.accentColor ?? '#64748b'} />
                 {equippedCore && (
                   <img
-                    src={`/assets/portraits/${equippedCore.id}.webp`}
+                    src={portraitUrl(equippedCore.id)}
                     alt={equippedCore.name}
                     className="df-loadout-mini-img"
                     onError={(e) => {

@@ -19,7 +19,10 @@ import type {
 import {
   ARC_FRAMES,
   ATLAS_JSON_URL,
+  BLIZZARD_VORTEX_FRAMES,
+  CYCLONE_FRAMES,
   DRONE_FRAMES,
+  FIRE_TORNADO_FRAMES,
   LAVA_ORB_FRAMES,
   MUZZLE_FLASH_FRAMES,
   chapterBgUrl,
@@ -56,7 +59,7 @@ const ENEMY_VISUAL_SCALE_BOOST = 1.26;
 
 const DAMAGE_FONT_NAME = 'DeadfireDamageFont';
 const DAMAGE_POOL_SIZE = 80;
-const PARTICLE_POOL_SIZE = 220;
+const PARTICLE_POOL_SIZE = 360;
 const AMBIENT_POOL_SIZE = 20;
 const IMPACT_GLOW_POOL_SIZE = 24;
 const GROUND_LIGHT_POOL_SIZE = 16;
@@ -64,6 +67,7 @@ const DECAL_POOL_SIZE = 24;
 const SHELL_POOL_SIZE = 24;
 const ARC_POOL_SIZE = 48;
 const RING_POOL_SIZE = 36;
+const EMP_PILLAR_POOL_SIZE = 12;
 
 export interface BattleSceneOptions {
   container: HTMLElement;
@@ -193,12 +197,40 @@ interface ActiveArc {
 
 interface ActiveRing {
   ring: Sprite;
-  glow: Sprite;
+  cloud: Sprite;
+  flash: Sprite;
   lifeMs: number;
   maxLifeMs: number;
   startScale: number;
   endScale: number;
-  glowMaxScale: number;
+  cloudBaseScale: number;
+  flashBaseScale: number;
+  cloudVRot: number;
+}
+
+interface TornadoVisual {
+  funnel: Sprite;
+  groundShadow: Sprite;
+  groundAura: Sprite;
+  ringContainer: Container;
+  outerRing: Sprite;
+  innerDarkRing: Sprite;
+}
+
+interface ActiveEmpPillar {
+  pillar: Sprite;
+  coreFlash: Sprite;
+  groundSpot: Sprite;
+  ringContainer: Container;
+  groundRing: Sprite;
+  lifeMs: number;
+  maxLifeMs: number;
+  targetX: number;
+  targetY: number;
+  baseScaleX: number;
+  baseScaleY: number;
+  ringTargetScale: number;
+  strobeSeed: number;
 }
 
 interface ActiveImpactGlow {
@@ -250,6 +282,12 @@ interface ActiveParticle {
   maxLifeMs: number;
   startScale: number;
   endScale: number;
+  baseAlpha: number;
+  spiralCenterX: number;
+  spiralRadius: number;
+  spiralRadiusVel: number;
+  spiralAngle: number;
+  spiralAngVel: number;
 }
 
 interface AmbientParticle {
@@ -282,8 +320,12 @@ interface ActiveDamageText {
 }
 
 interface ActiveBeamPair {
-  beam: Sprite;
+  outerBeam: Sprite;
+  coreBeam: Sprite;
   capStart: Sprite;
+  startGlow: Sprite;
+  startRayA: Sprite;
+  startRayB: Sprite;
   capEnd: Sprite;
 }
 
@@ -341,6 +383,7 @@ export class BattleScene {
   private readonly groundLightLayer = new Container();
   private readonly shadowLayer = new Container();
   private readonly entityLayer = new Container();
+  private readonly tornadoLayer = new Container();
   private readonly airLayer = new Container();
   private readonly wallAndTurretLayer = new Container();
   private readonly shellLayer = new Container();
@@ -388,6 +431,7 @@ export class BattleScene {
   private readonly freeEnemies: EnemyVisual[] = [];
   private readonly projectilePool: Sprite[] = [];
   private readonly groundHazardPool: Sprite[] = [];
+  private readonly tornadoPool: TornadoVisual[] = [];
   private readonly decalPool: ActiveDecal[] = [];
   private readonly groundLightPool: ActiveGroundLight[] = [];
   private readonly shellPool: ActiveShell[] = [];
@@ -395,6 +439,7 @@ export class BattleScene {
   private readonly dronePool: { sprite: Sprite; shadow: Sprite }[] = [];
   private readonly ballLightningPool: Sprite[] = [];
   private readonly beamPool: ActiveBeamPair[] = [];
+  private readonly empPillarPool: ActiveEmpPillar[] = [];
   private readonly arcPool: ActiveArc[] = [];
   private readonly ringPool: ActiveRing[] = [];
   private readonly impactGlowPool: ActiveImpactGlow[] = [];
@@ -457,6 +502,7 @@ export class BattleScene {
 
     // Assemble full-bleed Cover backdrop + logical 540×960 battlefield hierarchy
     this.entityLayer.sortableChildren = true;
+    this.tornadoLayer.sortableChildren = true;
     this.groundFxLayer.addChild(
       this.decalLayer,
       this.groundHazardLayer,
@@ -466,6 +512,7 @@ export class BattleScene {
       this.groundFxLayer,
       this.shadowLayer,
       this.entityLayer,
+      this.tornadoLayer,
       this.airLayer,
       this.wallAndTurretLayer,
       this.projectileLayer,
@@ -798,8 +845,8 @@ export class BattleScene {
     this.syncWall(snapshot, dtMs);
     this.syncHeroAndCorePet(snapshot, dtMs, dtSec);
     this.syncEnemies(snapshot.enemies, dtMs);
-    this.syncProjectiles(snapshot.projectiles);
-    this.syncHazards(snapshot.hazards, dtSec);
+    this.syncProjectiles(snapshot.projectiles, dtMs);
+    this.syncHazards(snapshot.hazards, dtMs, dtSec);
     this.syncFocusReticle(snapshot, dtSec);
 
     // 2. Consume frame-batched BattleEvents
@@ -815,8 +862,9 @@ export class BattleScene {
     this.updateDecals(dtMs);
     this.updateGroundLights(dtMs);
     this.updateShellCasings(dtMs, dtSec);
+    this.updateEmpPillars(dtMs);
     this.updateArcs(dtMs);
-    this.updateRings(dtMs);
+    this.updateRings(dtMs, dtSec);
     this.updateImpactGlows(dtMs);
     this.updateParticles(dtMs, dtSec);
     this.updateAmbientParticles(dtSec);
@@ -905,32 +953,92 @@ export class BattleScene {
       });
     }
 
-    // Pre-allocate shockwave & explosion glow rings
+    // Pre-allocate shockwave rings, volumetric explosion clouds & white-hot core flash
     const ringTex = this.tex('fx_ring_shockwave');
-    const glowTex = this.tex('fx_explosion_glow');
+    const cloudTex = this.tex('fx_explosion_glow');
+    const softGlowTex = this.tex('fx_glow_soft');
     for (let i = 0; i < RING_POOL_SIZE; i++) {
       const ring = new Sprite(ringTex);
       ring.anchor.set(0.5);
       ring.blendMode = 'add';
       ring.visible = false;
-      const glow = new Sprite(glowTex);
-      glow.anchor.set(0.5);
-      glow.blendMode = 'add';
-      glow.visible = false;
-      this.additiveFxLayer.addChild(glow, ring);
+
+      const cloud = new Sprite(cloudTex);
+      cloud.anchor.set(0.5);
+      cloud.blendMode = 'normal';
+      cloud.visible = false;
+
+      const flash = new Sprite(softGlowTex);
+      flash.anchor.set(0.5);
+      flash.blendMode = 'add';
+      flash.tint = 0xffffff;
+      flash.visible = false;
+
+      this.additiveFxLayer.addChild(cloud, ring, flash);
       this.ringPool.push({
         ring,
-        glow,
+        cloud,
+        flash,
         lifeMs: 0,
-        maxLifeMs: 320,
-        startScale: 0.2,
-        endScale: 1.0,
-        glowMaxScale: 1.0,
+        maxLifeMs: 450,
+        startScale: 0.25,
+        endScale: 1.15,
+        cloudBaseScale: 1.0,
+        flashBaseScale: 1.0,
+        cloudVRot: 0,
+      });
+    }
+
+    // Pre-allocate sky-falling EMP lightning pillars (emp_strike)
+    const empPillarTex = this.tex('fx_emp_pillar');
+    for (let i = 0; i < EMP_PILLAR_POOL_SIZE; i++) {
+      const groundSpot = new Sprite(softGlowTex);
+      groundSpot.anchor.set(0.5);
+      groundSpot.blendMode = 'add';
+      groundSpot.tint = 0x8b5cf6;
+      groundSpot.visible = false;
+      this.groundLightLayer.addChild(groundSpot);
+
+      const ringContainer = new Container();
+      ringContainer.scale.set(1, 0.44);
+      ringContainer.visible = false;
+      const groundRing = new Sprite(ringTex);
+      groundRing.anchor.set(0.5);
+      groundRing.blendMode = 'add';
+      groundRing.tint = 0xa78bfa;
+      ringContainer.addChild(groundRing);
+      this.groundHazardLayer.addChild(ringContainer);
+
+      const pillar = new Sprite(empPillarTex);
+      pillar.anchor.set(0.5, 0.91);
+      pillar.blendMode = 'add';
+      pillar.visible = false;
+
+      const coreFlash = new Sprite(empPillarTex);
+      coreFlash.anchor.set(0.5, 0.91);
+      coreFlash.blendMode = 'add';
+      coreFlash.tint = 0xe0f2fe;
+      coreFlash.visible = false;
+
+      this.additiveFxLayer.addChild(pillar, coreFlash);
+      this.empPillarPool.push({
+        pillar,
+        coreFlash,
+        groundSpot,
+        ringContainer,
+        groundRing,
+        lifeMs: 0,
+        maxLifeMs: 240,
+        targetX: 0,
+        targetY: 0,
+        baseScaleX: 1,
+        baseScaleY: 1,
+        ringTargetScale: 1,
+        strobeSeed: i * 1.37,
       });
     }
 
     // Pre-allocate 24 soft radial impact bloom glows (crits, executes, explosions)
-    const softGlowTex = this.tex('fx_glow_soft');
     for (let i = 0; i < IMPACT_GLOW_POOL_SIZE; i++) {
       const sprite = new Sprite(softGlowTex);
       sprite.anchor.set(0.5);
@@ -1000,7 +1108,7 @@ export class BattleScene {
       });
     }
 
-    // Pre-allocate 220 elemental particles
+    // Pre-allocate 360 elemental particles (linear + spiral tornado streams + projectile trails)
     const emberTex = this.tex('fx_particle_ember');
     for (let i = 0; i < PARTICLE_POOL_SIZE; i++) {
       const sprite = new Sprite(emberTex);
@@ -1019,6 +1127,12 @@ export class BattleScene {
         maxLifeMs: 400,
         startScale: 0.5,
         endScale: 0.05,
+        baseAlpha: 1,
+        spiralCenterX: 0,
+        spiralRadius: 0,
+        spiralRadiusVel: 0,
+        spiralAngle: 0,
+        spiralAngVel: 0,
       });
     }
 
@@ -1715,7 +1829,7 @@ export class BattleScene {
     }
   }
 
-  private syncProjectiles(projectiles: readonly ProjectileSnapshot[]): void {
+  private syncProjectiles(projectiles: readonly ProjectileSnapshot[], dtMs: number): void {
     const count = projectiles.length;
     while (this.projectilePool.length < count) {
       const sp = new Sprite(this.tex('proj_bullet_physical'));
@@ -1725,6 +1839,7 @@ export class BattleScene {
       this.projectilePool.push(sp);
     }
 
+    const emitTrails = dtMs > 0;
     for (let i = 0; i < count; i++) {
       const p = projectiles[i]!;
       const sp = this.projectilePool[i]!;
@@ -1740,15 +1855,16 @@ export class BattleScene {
         isTracer || p.kind === 'wind_blade' || p.kind === 'enemy_volt' ? 'add' : 'normal';
 
       if (p.kind === 'bullet') {
-        // Sleek high-velocity glowing tracer needle beam
-        sp.scale.set(0.68, 0.88);
+        // Slim, razor-sharp glowing 22×92 tracer needle
+        sp.scale.set(0.84, 0.96);
       } else if (p.kind === 'bullet_split') {
-        sp.scale.set(0.66, 0.82);
+        sp.scale.set(0.72, 0.74);
       } else if (p.kind === 'wind_blade') {
-        const s = Math.max(0.62, (p.radius * 2.45) / 104);
+        const s = Math.max(0.68, (p.radius * 2.55) / 104);
         sp.scale.set(s);
       } else if (p.kind === 'thermobaric' || p.kind === 'dry_ice') {
-        sp.scale.set(0.76);
+        // Bold sculpted 56×116 warhead / crystalline ice lance
+        sp.scale.set(0.84);
       } else if (p.kind === 'enemy_volt') {
         const s = Math.max(0.56, (p.radius * 2.4) / 56);
         sp.scale.set(s);
@@ -1756,7 +1872,11 @@ export class BattleScene {
         const s = Math.max(0.56, (p.radius * 2.3) / 48);
         sp.scale.set(s);
       } else {
-        sp.scale.set(0.62);
+        sp.scale.set(0.68);
+      }
+
+      if (emitTrails) {
+        this.emitProjectileTrail(p, angle);
       }
     }
 
@@ -1765,8 +1885,351 @@ export class BattleScene {
     }
   }
 
-  private syncHazards(hazards: readonly HazardSnapshot[], dtSec: number): void {
+  private emitProjectileTrail(p: ProjectileSnapshot, angle: number): void {
+    const backX = -Math.cos(angle);
+    const backY = -Math.sin(angle);
+    const perpX = -backY;
+    const perpY = backX;
+
+    if (p.kind === 'dry_ice') {
+      // Crystal frost snowflake shard + icy mist vapor every frame
+      const shard = this.acquireParticle();
+      if (shard) {
+        const lat = (this.rand() - 0.5) * 14;
+        shard.sprite.texture = this.tex('fx_particle_shard');
+        shard.sprite.tint = this.rand() > 0.45 ? 0x7dd3fc : 0xe0f2fe;
+        shard.sprite.blendMode = 'add';
+        shard.sprite.position.set(p.x + backX * 26 + perpX * lat, p.y + backY * 26 + perpY * lat);
+        shard.sprite.rotation = this.rand() * Math.PI * 2;
+        shard.sprite.visible = true;
+        shard.sprite.alpha = 0.92;
+        shard.baseAlpha = 0.92;
+        shard.vx = backX * (38 + this.rand() * 42) + perpX * (this.rand() - 0.5) * 44;
+        shard.vy = backY * (38 + this.rand() * 42) + perpY * (this.rand() - 0.5) * 44;
+        shard.gravity = 0;
+        shard.drag = 0.92;
+        shard.vRot = (this.rand() - 0.5) * 10;
+        shard.startScale = 0.36 + this.rand() * 0.2;
+        shard.endScale = 0.06;
+        shard.lifeMs = 240 + this.rand() * 110;
+        shard.maxLifeMs = shard.lifeMs;
+        shard.sprite.scale.set(shard.startScale);
+      }
+      const mist = this.acquireParticle();
+      if (mist) {
+        mist.sprite.texture = this.tex('fx_particle_smoke');
+        mist.sprite.tint = 0xbae6fd;
+        mist.sprite.blendMode = 'add';
+        mist.sprite.position.set(p.x + backX * 20, p.y + backY * 20);
+        mist.sprite.rotation = this.rand() * Math.PI * 2;
+        mist.sprite.visible = true;
+        mist.sprite.alpha = 0.45;
+        mist.baseAlpha = 0.45;
+        mist.vx = backX * 22 + (this.rand() - 0.5) * 24;
+        mist.vy = backY * 22 + (this.rand() - 0.5) * 24;
+        mist.gravity = 0;
+        mist.drag = 0.94;
+        mist.vRot = (this.rand() - 0.5) * 3;
+        mist.startScale = 0.22;
+        mist.endScale = 0.56;
+        mist.lifeMs = 260 + this.rand() * 90;
+        mist.maxLifeMs = mist.lifeMs;
+        mist.sprite.scale.set(mist.startScale);
+      }
+    } else if (p.kind === 'thermobaric' || p.kind === 'napalm_bomb') {
+      const nozzleDist = p.kind === 'thermobaric' ? 30 : 18;
+      // Blazing fiery spark/ember + billowing dark ash smoke every frame
+      const ember = this.acquireParticle();
+      if (ember) {
+        const lat = (this.rand() - 0.5) * 10;
+        const isSpark = this.rand() > 0.45;
+        ember.sprite.texture = this.tex(isSpark ? 'fx_particle_spark' : 'fx_particle_ember');
+        ember.sprite.tint = this.rand() > 0.4 ? 0xf97316 : 0xfef08a;
+        ember.sprite.blendMode = 'add';
+        ember.sprite.position.set(
+          p.x + backX * nozzleDist + perpX * lat,
+          p.y + backY * nozzleDist + perpY * lat,
+        );
+        ember.sprite.rotation = angle + Math.PI + (this.rand() - 0.5) * 0.4;
+        ember.sprite.visible = true;
+        ember.sprite.alpha = 0.95;
+        ember.baseAlpha = 0.95;
+        const spd = 65 + this.rand() * 65;
+        ember.vx = backX * spd + perpX * (this.rand() - 0.5) * 52;
+        ember.vy = backY * spd + perpY * (this.rand() - 0.5) * 52;
+        ember.gravity = 0;
+        ember.drag = 0.9;
+        ember.vRot = isSpark ? 0 : (this.rand() - 0.5) * 8;
+        ember.startScale = isSpark ? 0.48 : 0.46;
+        ember.endScale = 0.06;
+        ember.lifeMs = 210 + this.rand() * 100;
+        ember.maxLifeMs = ember.lifeMs;
+        ember.sprite.scale.set(ember.startScale);
+      }
+      const smoke = this.acquireParticle();
+      if (smoke) {
+        const lat = (this.rand() - 0.5) * 8;
+        smoke.sprite.texture = this.tex('fx_particle_smoke');
+        smoke.sprite.tint = this.rand() > 0.5 ? 0x3f3f46 : 0x52525b;
+        smoke.sprite.blendMode = 'normal';
+        smoke.sprite.position.set(
+          p.x + backX * (nozzleDist + 8) + perpX * lat,
+          p.y + backY * (nozzleDist + 8) + perpY * lat,
+        );
+        smoke.sprite.rotation = this.rand() * Math.PI * 2;
+        smoke.sprite.visible = true;
+        smoke.sprite.alpha = 0.58;
+        smoke.baseAlpha = 0.58;
+        smoke.vx = backX * 26 + perpX * (this.rand() - 0.5) * 30;
+        smoke.vy = backY * 26 + perpY * (this.rand() - 0.5) * 30 - 10;
+        smoke.gravity = -18;
+        smoke.drag = 0.95;
+        smoke.vRot = (this.rand() - 0.5) * 4;
+        smoke.startScale = 0.24;
+        smoke.endScale = 0.68;
+        smoke.lifeMs = 340 + this.rand() * 140;
+        smoke.maxLifeMs = smoke.lifeMs;
+        smoke.sprite.scale.set(smoke.startScale);
+      }
+    } else if (p.kind === 'cryo_bomb') {
+      const mist = this.acquireParticle();
+      if (mist) {
+        mist.sprite.texture = this.tex('fx_particle_smoke');
+        mist.sprite.tint = 0x7dd3fc;
+        mist.sprite.blendMode = 'add';
+        mist.sprite.position.set(p.x + backX * 14, p.y + backY * 14);
+        mist.sprite.rotation = this.rand() * Math.PI * 2;
+        mist.sprite.visible = true;
+        mist.sprite.alpha = 0.56;
+        mist.baseAlpha = 0.56;
+        mist.vx = backX * 24 + (this.rand() - 0.5) * 28;
+        mist.vy = backY * 24 + (this.rand() - 0.5) * 28;
+        mist.gravity = 0;
+        mist.drag = 0.94;
+        mist.vRot = (this.rand() - 0.5) * 3.5;
+        mist.startScale = 0.28;
+        mist.endScale = 0.66;
+        mist.lifeMs = 300 + this.rand() * 120;
+        mist.maxLifeMs = mist.lifeMs;
+        mist.sprite.scale.set(mist.startScale);
+      }
+      if ((this.renderSeq & 1) === 0) {
+        const flake = this.acquireParticle();
+        if (flake) {
+          flake.sprite.texture = this.tex('fx_particle_shard');
+          flake.sprite.tint = 0xe0f2fe;
+          flake.sprite.blendMode = 'add';
+          flake.sprite.position.set(
+            p.x + (this.rand() - 0.5) * 14,
+            p.y + (this.rand() - 0.5) * 14,
+          );
+          flake.sprite.rotation = this.rand() * Math.PI * 2;
+          flake.sprite.visible = true;
+          flake.sprite.alpha = 0.85;
+          flake.baseAlpha = 0.85;
+          flake.vx = (this.rand() - 0.5) * 40;
+          flake.vy = (this.rand() - 0.5) * 40;
+          flake.gravity = 0;
+          flake.drag = 0.92;
+          flake.vRot = (this.rand() - 0.5) * 10;
+          flake.startScale = 0.34;
+          flake.endScale = 0.06;
+          flake.lifeMs = 240;
+          flake.maxLifeMs = 240;
+          flake.sprite.scale.set(flake.startScale);
+        }
+      }
+    } else if (p.kind === 'wind_blade') {
+      // Emerald crescent afterimage ghost + wind-shear streak
+      const ghost = this.acquireParticle();
+      if (ghost) {
+        ghost.sprite.texture = this.tex('proj_wind_blade');
+        ghost.sprite.tint = 0x34d399;
+        ghost.sprite.blendMode = 'add';
+        ghost.sprite.position.set(p.x + backX * 12, p.y + backY * 12);
+        ghost.sprite.rotation = angle + Math.PI / 2;
+        ghost.sprite.visible = true;
+        ghost.sprite.alpha = 0.42;
+        ghost.baseAlpha = 0.42;
+        ghost.vx = backX * 18;
+        ghost.vy = backY * 18;
+        ghost.gravity = 0;
+        ghost.drag = 0.92;
+        ghost.vRot = 0;
+        const s = Math.max(0.56, (p.radius * 2.25) / 104);
+        ghost.startScale = s;
+        ghost.endScale = s * 0.65;
+        ghost.lifeMs = 135;
+        ghost.maxLifeMs = 135;
+        ghost.sprite.scale.set(s);
+      }
+      const streak = this.acquireParticle();
+      if (streak) {
+        const side = this.rand() > 0.5 ? 1 : -1;
+        const spread = (0.35 + this.rand() * 0.55) * p.radius;
+        streak.sprite.texture = this.tex('fx_particle_spark');
+        streak.sprite.tint = 0x6ee7b7;
+        streak.sprite.blendMode = 'add';
+        streak.sprite.position.set(
+          p.x + backX * 10 + perpX * side * spread,
+          p.y + backY * 10 + perpY * side * spread,
+        );
+        streak.sprite.rotation = angle + Math.PI;
+        streak.sprite.visible = true;
+        streak.sprite.alpha = 0.82;
+        streak.baseAlpha = 0.82;
+        streak.vx = backX * 65 + perpX * side * 22;
+        streak.vy = backY * 65 + perpY * side * 22;
+        streak.gravity = 0;
+        streak.drag = 0.9;
+        streak.vRot = 0;
+        streak.startScale = 0.52;
+        streak.endScale = 0.08;
+        streak.lifeMs = 180;
+        streak.maxLifeMs = 180;
+        streak.sprite.scale.set(0.52);
+      }
+    }
+  }
+
+  private emitTornadoSpiralParticles(
+    kind: 'cyclone' | 'fire_tornado' | 'blizzard_vortex',
+    cx: number,
+    cy: number,
+    radius: number,
+    funnelH: number,
+    hazardId: number,
+  ): void {
+    const count = 2 + (((this.renderSeq >> 1) + hazardId) & 1); // 2-3 spiraling particles every 2 frames
+    for (let k = 0; k < count; k++) {
+      const p = this.acquireParticle();
+      if (!p) break;
+
+      const startAng = this.rand() * Math.PI * 2;
+      const startRad = Math.max(12, radius * (0.14 + this.rand() * 0.24));
+      const startY = cy + 6 - this.rand() * (funnelH * 0.28);
+
+      p.spiralCenterX = cx;
+      p.spiralRadius = startRad;
+      p.spiralRadiusVel = radius * (0.55 + this.rand() * 0.45);
+      p.spiralAngle = startAng;
+      p.spiralAngVel = (kind === 'fire_tornado' ? 11.5 : 10.2) + this.rand() * 4.5;
+      p.vx = 0;
+      p.vy = -(funnelH * (0.95 + this.rand() * 0.55));
+      p.gravity = 0;
+      p.drag = 1;
+
+      p.sprite.position.set(cx + Math.cos(startAng) * startRad, startY);
+      p.sprite.visible = true;
+
+      if (kind === 'cyclone') {
+        const isSpark = k % 2 === 0;
+        p.sprite.texture = this.tex(isSpark ? 'fx_particle_spark' : 'fx_particle_shard');
+        p.sprite.tint = this.rand() > 0.4 ? 0x34d399 : 0xa7f3d0;
+        p.sprite.blendMode = 'add';
+        p.baseAlpha = 0.92;
+        p.vRot = (this.rand() - 0.5) * 14;
+        p.startScale = isSpark ? 0.55 : 0.42;
+        p.endScale = 0.1;
+      } else if (kind === 'fire_tornado') {
+        const isSmoke = k === 2 && this.rand() > 0.5;
+        p.sprite.texture = this.tex(
+          isSmoke ? 'fx_particle_smoke' : k % 2 === 0 ? 'fx_particle_ember' : 'fx_particle_spark',
+        );
+        p.sprite.tint = isSmoke ? 0x44403c : this.rand() > 0.4 ? 0xf97316 : 0xfef08a;
+        p.sprite.blendMode = isSmoke ? 'normal' : 'add';
+        p.baseAlpha = isSmoke ? 0.52 : 0.96;
+        p.vRot = (this.rand() - 0.5) * 10;
+        p.startScale = isSmoke ? 0.34 : 0.52;
+        p.endScale = isSmoke ? 0.72 : 0.08;
+      } else {
+        const isShard = k % 2 === 0;
+        p.sprite.texture = this.tex(isShard ? 'fx_particle_shard' : 'fx_particle_ember');
+        p.sprite.tint = this.rand() > 0.4 ? 0x38bdf8 : 0xe0f2fe;
+        p.sprite.blendMode = 'add';
+        p.baseAlpha = 0.95;
+        p.vRot = (this.rand() - 0.5) * 14;
+        p.startScale = isShard ? 0.52 : 0.38;
+        p.endScale = 0.1;
+      }
+
+      p.lifeMs = 340 + this.rand() * 200;
+      p.maxLifeMs = p.lifeMs;
+      p.sprite.alpha = p.baseAlpha;
+      p.sprite.scale.set(p.startScale);
+    }
+  }
+
+  private emitBeamSparks(
+    x1: number,
+    y1: number,
+    dx: number,
+    dy: number,
+    len: number,
+    isOrbital: boolean,
+    element: ElementType,
+  ): void {
+    const ux = dx / len;
+    const uy = dy / len;
+    const px = -uy;
+    const py = ux;
+
+    // Clip ray to visible arena so scorching sparks always land onscreen
+    let tMax = len;
+    if (ux > 1e-4) tMax = Math.min(tMax, (LOGICAL_VIEWPORT.width - 12 - x1) / ux);
+    else if (ux < -1e-4) tMax = Math.min(tMax, (12 - x1) / ux);
+    if (uy > 1e-4) tMax = Math.min(tMax, (LOGICAL_VIEWPORT.height - 16 - y1) / uy);
+    else if (uy < -1e-4) tMax = Math.min(tMax, (16 - y1) / uy);
+    const visLen = Math.max(24, Math.min(len, tMax));
+
+    // 2 scorching sparks tearing off mid-beam + 1-2 intense plasma sparks at visible beam tip/impact
+    const count = isOrbital ? 3 : 2;
+    for (let k = 0; k < count; k++) {
+      const p = this.acquireParticle();
+      if (!p) break;
+      const isTip = k === count - 1;
+      const distAlong = isTip
+        ? visLen * (isOrbital ? 0.98 : 0.82 + this.rand() * 0.16)
+        : visLen * (0.18 + this.rand() * 0.64);
+      const side = this.rand() > 0.5 ? 1 : -1;
+      const sx = x1 + ux * distAlong + px * (this.rand() - 0.5) * (isOrbital ? 28 : 12);
+      const sy = y1 + uy * distAlong + py * (this.rand() - 0.5) * (isOrbital ? 28 : 12);
+
+      const sprayAng = isTip
+        ? this.rand() * Math.PI * 2
+        : Math.atan2(uy, ux) + side * (0.55 + this.rand() * 0.9);
+      const speed = (isTip ? 115 : 85) + this.rand() * 145;
+
+      p.sprite.texture = this.tex(this.rand() > 0.35 ? 'fx_particle_spark' : 'fx_particle_ember');
+      p.sprite.tint = isOrbital
+        ? this.rand() > 0.45
+          ? 0xfef08a
+          : 0xf472b6
+        : this.rand() > 0.35
+          ? 0xffffff
+          : ELEMENT_TINT[element];
+      p.sprite.blendMode = 'add';
+      p.sprite.position.set(sx, sy);
+      p.sprite.rotation = sprayAng;
+      p.sprite.visible = true;
+      p.sprite.alpha = 0.96;
+      p.baseAlpha = 0.96;
+      p.vx = Math.cos(sprayAng) * speed;
+      p.vy = Math.sin(sprayAng) * speed;
+      p.gravity = 0;
+      p.drag = 0.89;
+      p.vRot = 0;
+      p.startScale = isTip ? 0.62 : 0.46;
+      p.endScale = 0.08;
+      p.lifeMs = 150 + this.rand() * 110;
+      p.maxLifeMs = p.lifeMs;
+      p.sprite.scale.set(p.startScale);
+    }
+  }
+
+  private syncHazards(hazards: readonly HazardSnapshot[], dtMs: number, dtSec: number): void {
     let groundIdx = 0;
+    let tornadoIdx = 0;
     let vehIdx = 0;
     let droneIdx = 0;
     let ballIdx = 0;
@@ -1781,13 +2244,122 @@ export class BattleScene {
       if (
         h.kind === 'cyclone' ||
         h.kind === 'fire_tornado' ||
-        h.kind === 'blizzard_vortex' ||
+        h.kind === 'blizzard_vortex'
+      ) {
+        if (tornadoIdx >= this.tornadoPool.length) {
+          const groundShadow = new Sprite(this.tex('shadow_ellipse'));
+          groundShadow.anchor.set(0.5);
+          groundShadow.visible = false;
+          this.shadowLayer.addChild(groundShadow);
+
+          const groundAura = new Sprite(this.tex('fx_glow_soft'));
+          groundAura.anchor.set(0.5);
+          groundAura.blendMode = 'add';
+          groundAura.visible = false;
+          this.groundLightLayer.addChild(groundAura);
+
+          const ringContainer = new Container();
+          ringContainer.scale.set(1, 0.44);
+          ringContainer.visible = false;
+
+          const innerDarkRing = new Sprite(this.tex('fx_ring_shockwave'));
+          innerDarkRing.anchor.set(0.5);
+          innerDarkRing.blendMode = 'normal';
+          innerDarkRing.alpha = 0.56;
+
+          const outerRing = new Sprite(this.tex('fx_ring_shockwave'));
+          outerRing.anchor.set(0.5);
+          outerRing.blendMode = 'add';
+
+          ringContainer.addChild(innerDarkRing, outerRing);
+          this.groundHazardLayer.addChild(ringContainer);
+
+          const funnel = new Sprite(this.tex('haz_cyclone'));
+          funnel.anchor.set(0.5, 0.86);
+          funnel.blendMode = 'normal';
+          funnel.visible = false;
+          this.tornadoLayer.addChild(funnel);
+
+          this.tornadoPool.push({
+            funnel,
+            groundShadow,
+            groundAura,
+            ringContainer,
+            outerRing,
+            innerDarkRing,
+          });
+        }
+
+        const tv = this.tornadoPool[tornadoIdx++]!;
+        const isFire = h.kind === 'fire_tornado';
+        const isIce = h.kind === 'blizzard_vortex';
+        const frames = isFire
+          ? FIRE_TORNADO_FRAMES
+          : isIce
+            ? BLIZZARD_VORTEX_FRAMES
+            : CYCLONE_FRAMES;
+
+        // 4-beat high-frequency wave frame swap + micro-mirror breathing (NO flat disc rotation!)
+        const beat = Math.floor(this.clockMs / 85 + h.id) % 4;
+        const frameIdx = beat & 1;
+        const mirror = beat < 2 ? 1 : -1;
+        const breathe = Math.sin(this.clockMs * 0.013 + h.id * 1.3);
+        const targetH = Math.max(156, h.radius * 2.18);
+        const baseScale = targetH / 208;
+
+        tv.funnel.texture = this.tex(frames[frameIdx]!);
+        tv.funnel.visible = true;
+        tv.funnel.position.set(h.x, h.y + 8);
+        tv.funnel.zIndex = h.y;
+        tv.funnel.rotation = Math.sin(this.clockMs * 0.0042 + h.id * 1.7) * 0.085;
+        tv.funnel.scale.set(
+          mirror * baseScale * (1 + 0.072 * breathe),
+          baseScale * (1 - 0.042 * breathe),
+        );
+        tv.funnel.alpha = fadeAlpha * 0.98;
+
+        // Ground dark shadow + perspective spinning dark vortex dust & bright elemental ring
+        tv.groundShadow.visible = true;
+        tv.groundShadow.position.set(h.x, h.y + 10);
+        tv.groundShadow.width = h.radius * 1.7;
+        tv.groundShadow.height = h.radius * 0.72;
+        tv.groundShadow.alpha = fadeAlpha * 0.62;
+
+        const elemTint = isFire ? 0xf97316 : isIce ? 0x38bdf8 : 0x34d399;
+        const darkRingTint = isFire ? 0x291108 : isIce ? 0x0c2d48 : 0x0a2e26;
+
+        tv.groundAura.visible = true;
+        tv.groundAura.position.set(h.x, h.y + 6);
+        tv.groundAura.tint = elemTint;
+        const auraW = h.radius * (2.05 + 0.14 * breathe);
+        tv.groundAura.width = auraW;
+        tv.groundAura.height = auraW * 0.46;
+        tv.groundAura.alpha = fadeAlpha * (0.42 + 0.1 * breathe);
+
+        tv.ringContainer.visible = true;
+        tv.ringContainer.position.set(h.x, h.y + 7);
+        const ringScale = (h.radius * 1.85) / 192;
+        tv.outerRing.tint = elemTint;
+        tv.outerRing.scale.set(ringScale * (1 + 0.05 * breathe));
+        tv.outerRing.alpha = fadeAlpha * 0.72;
+        tv.outerRing.rotation += dtSec * 7.2;
+
+        tv.innerDarkRing.tint = darkRingTint;
+        tv.innerDarkRing.scale.set(ringScale * 0.76);
+        tv.innerDarkRing.alpha = fadeAlpha * 0.58;
+        tv.innerDarkRing.rotation -= dtSec * 5.6;
+
+        // Every 2 frames spray 2-3 spiraling particles climbing up around the funnel
+        if (dtMs > 0 && ((this.renderSeq + h.id) & 1) === 0) {
+          this.emitTornadoSpiralParticles(h.kind, h.x, h.y, h.radius, targetH, h.id);
+        }
+      } else if (
         h.kind === 'fire_zone' ||
         h.kind === 'scorched_trail' ||
         h.kind === 'cryo_mist'
       ) {
         if (groundIdx >= this.groundHazardPool.length) {
-          const sp = new Sprite(this.tex('haz_cyclone'));
+          const sp = new Sprite(this.tex('haz_fire_zone'));
           sp.anchor.set(0.5);
           this.groundHazardLayer.addChild(sp);
           this.groundHazardPool.push(sp);
@@ -1800,15 +2372,7 @@ export class BattleScene {
         sp.width = diameter;
         sp.height = diameter;
         sp.alpha = fadeAlpha * (h.kind === 'scorched_trail' ? 0.85 : 0.92);
-        if (
-          h.kind === 'cyclone' ||
-          h.kind === 'fire_tornado' ||
-          h.kind === 'blizzard_vortex'
-        ) {
-          sp.rotation += dtSec * 7.5;
-        } else {
-          sp.rotation = (h.id * 1.37) % (Math.PI * 2);
-        }
+        sp.rotation = (h.id * 1.37) % (Math.PI * 2);
       } else if (h.kind === 'armored_car' || h.kind === 'doomsday_tank') {
         if (vehIdx >= this.vehiclePool.length) {
           const sp = new Sprite(this.tex('veh_armored_car'));
@@ -1878,23 +2442,67 @@ export class BattleScene {
         sp.alpha = fadeAlpha;
       } else if (h.kind === 'beam_ray' || h.kind === 'orbital_laser') {
         if (beamIdx >= this.beamPool.length) {
-          const beam = new Sprite(this.tex('beam_segment'));
-          beam.anchor.set(0.5, 1);
-          beam.blendMode = 'add';
+          const outerBeam = new Sprite(this.tex('beam_segment'));
+          outerBeam.anchor.set(0.5, 1);
+          outerBeam.blendMode = 'add';
+
+          const coreBeam = new Sprite(this.tex('beam_segment'));
+          coreBeam.anchor.set(0.5, 1);
+          coreBeam.blendMode = 'add';
+          coreBeam.tint = 0xffffff;
+
+          const startGlow = new Sprite(this.tex('fx_glow_soft'));
+          startGlow.anchor.set(0.5);
+          startGlow.blendMode = 'add';
+
           const capStart = new Sprite(this.tex('beam_cap'));
           capStart.anchor.set(0.5);
           capStart.blendMode = 'add';
+
+          const startRayA = new Sprite(this.tex('fx_particle_spark'));
+          startRayA.anchor.set(0.5);
+          startRayA.blendMode = 'add';
+          startRayA.tint = 0xffffff;
+
+          const startRayB = new Sprite(this.tex('fx_particle_spark'));
+          startRayB.anchor.set(0.5);
+          startRayB.blendMode = 'add';
+          startRayB.tint = 0xffffff;
+
           const capEnd = new Sprite(this.tex('beam_cap'));
           capEnd.anchor.set(0.5);
           capEnd.blendMode = 'add';
-          this.additiveFxLayer.addChild(beam, capStart, capEnd);
-          this.beamPool.push({ beam, capStart, capEnd });
+
+          this.additiveFxLayer.addChild(
+            outerBeam,
+            coreBeam,
+            startGlow,
+            capStart,
+            startRayA,
+            startRayB,
+            capEnd,
+          );
+          this.beamPool.push({
+            outerBeam,
+            coreBeam,
+            capStart,
+            startGlow,
+            startRayA,
+            startRayB,
+            capEnd,
+          });
         }
         const b = this.beamPool[beamIdx++]!;
         const isOrbital = h.kind === 'orbital_laser';
-        b.beam.texture = this.tex(isOrbital ? 'beam_orbital' : 'beam_segment');
-        b.beam.visible = true;
+        const beamTex = this.tex(isOrbital ? 'beam_orbital' : 'beam_segment');
+        b.outerBeam.texture = beamTex;
+        b.coreBeam.texture = beamTex;
+        b.outerBeam.visible = true;
+        b.coreBeam.visible = true;
         b.capStart.visible = true;
+        b.startGlow.visible = true;
+        b.startRayA.visible = true;
+        b.startRayB.visible = true;
         b.capEnd.visible = true;
 
         const x1 = h.x;
@@ -1915,32 +2523,82 @@ export class BattleScene {
         const dx = x2 - x1;
         const dy = y2 - y1;
         const len = Math.max(16, Math.hypot(dx, dy));
-        const flicker = 0.88 + 0.18 * Math.sin(this.clockMs * 0.045 + h.id);
-        const beamW = (h.width ?? (isOrbital ? 90 : 28)) * 1.45 * flicker;
+        const rot = Math.atan2(dy, dx) + Math.PI / 2;
+        const perpX = -dy / len;
+        const perpY = dx / len;
 
-        b.beam.position.set(x1, y1);
-        b.beam.rotation = Math.atan2(dy, dx) + Math.PI / 2;
-        b.beam.width = beamW;
-        b.beam.height = len;
-        b.beam.alpha = fadeAlpha * 0.95;
-
+        // Dual-core beam: broad pulsating outer plasma halo + intensely jittering white-hot inner core
+        const outerPulse = 0.88 + 0.2 * Math.sin(this.clockMs * 0.045 + h.id);
+        const coreJitter = 0.72 + 0.52 * this.rand();
+        const lateralJitter = (this.rand() - 0.5) * 3.4;
+        const baseW = h.width ?? (isOrbital ? 90 : 28);
+        const outerW = baseW * 1.85 * outerPulse;
+        const coreW = baseW * 0.5 * coreJitter;
         const tint = isOrbital ? 0xfef08a : ELEMENT_TINT[h.element];
-        b.beam.tint = isOrbital ? 0xffffff : tint;
+
+        b.outerBeam.position.set(x1, y1);
+        b.outerBeam.rotation = rot;
+        b.outerBeam.width = outerW;
+        b.outerBeam.height = len;
+        b.outerBeam.alpha = fadeAlpha * 0.84;
+        b.outerBeam.tint = isOrbital ? 0xf59e0b : tint;
+
+        b.coreBeam.position.set(x1 + perpX * lateralJitter, y1 + perpY * lateralJitter);
+        b.coreBeam.rotation = rot;
+        b.coreBeam.width = coreW;
+        b.coreBeam.height = len;
+        b.coreBeam.alpha = fadeAlpha * (0.85 + 0.15 * this.rand());
+        b.coreBeam.tint = 0xffffff;
+
+        // High-energy muzzle charge starburst at beam origin
+        const starPulse = 0.85 + 0.32 * this.rand();
+        b.startGlow.position.set(x1, y1);
+        b.startGlow.width = outerW * 1.85 * starPulse;
+        b.startGlow.height = outerW * 1.85 * starPulse;
+        b.startGlow.alpha = fadeAlpha * 0.72;
+        b.startGlow.tint = tint;
 
         b.capStart.position.set(x1, y1);
-        b.capStart.width = beamW * 1.1;
-        b.capStart.height = beamW * 1.1;
-        b.capStart.alpha = fadeAlpha * 0.85;
-        b.capStart.tint = tint;
+        b.capStart.width = outerW * 1.05 * starPulse;
+        b.capStart.height = outerW * 1.05 * starPulse;
+        b.capStart.alpha = fadeAlpha * 0.96;
+        b.capStart.tint = 0xffffff;
+
+        const rayRot = this.clockMs * 0.012 + h.id;
+        const rayLen = outerW * (1.25 + 0.45 * this.rand());
+        const rayThick = Math.max(8, baseW * 0.36);
+        b.startRayA.position.set(x1, y1);
+        b.startRayA.rotation = rayRot;
+        b.startRayA.width = rayLen;
+        b.startRayA.height = rayThick;
+        b.startRayA.alpha = fadeAlpha * 0.92;
+
+        b.startRayB.position.set(x1, y1);
+        b.startRayB.rotation = rayRot + Math.PI * 0.5;
+        b.startRayB.width = rayLen * 0.9;
+        b.startRayB.height = rayThick;
+        b.startRayB.alpha = fadeAlpha * 0.92;
 
         b.capEnd.position.set(x2, y2);
-        b.capEnd.width = beamW * 1.4;
-        b.capEnd.height = beamW * 1.4;
+        b.capEnd.width = outerW * 1.45 * starPulse;
+        b.capEnd.height = outerW * 1.45 * starPulse;
         b.capEnd.alpha = fadeAlpha;
         b.capEnd.tint = tint;
+
+        // Continuous ionizing scorching sparks along visible mid-section & beam end
+        if (dtMs > 0) {
+          this.emitBeamSparks(x1, y1, dx, dy, len, isOrbital, h.element);
+        }
       }
     }
 
+    for (let i = tornadoIdx; i < this.tornadoPool.length; i++) {
+      const tv = this.tornadoPool[i]!;
+      tv.funnel.visible = false;
+      tv.groundShadow.visible = false;
+      tv.groundAura.visible = false;
+      tv.ringContainer.visible = false;
+    }
     for (let i = groundIdx; i < this.groundHazardPool.length; i++) {
       this.groundHazardPool[i]!.visible = false;
     }
@@ -1957,8 +2615,12 @@ export class BattleScene {
     }
     for (let i = beamIdx; i < this.beamPool.length; i++) {
       const b = this.beamPool[i]!;
-      b.beam.visible = false;
+      b.outerBeam.visible = false;
+      b.coreBeam.visible = false;
       b.capStart.visible = false;
+      b.startGlow.visible = false;
+      b.startRayA.visible = false;
+      b.startRayB.visible = false;
       b.capEnd.visible = false;
     }
   }
@@ -2005,14 +2667,17 @@ export class BattleScene {
           break;
         }
         case 'skill_cast': {
+          const tx = ev.targetX ?? ev.x;
+          const ty = ev.targetY ?? ev.y;
+          if (ev.skillId === 'emp_strike') {
+            this.spawnEmpPillar(tx, ty);
+          }
           if (this.currentCoreId) {
             const strong = matchesCoreSkill(
               this.currentCoreId,
               ev.skillId,
               ev.synergyVariant,
             );
-            const tx = ev.targetX ?? ev.x;
-            const ty = ev.targetY ?? ev.y;
             this.triggerCorePulse(strong ? 1.0 : 0.42, strong, tx, ty);
           }
           break;
@@ -2087,7 +2752,7 @@ export class BattleScene {
             ev.big ? 0.62 : 0.46,
             ev.big ? 380 : 250,
           );
-          this.spawnBurstParticles(ev.x, ev.y, ev.element, ev.big ? 16 : 9);
+          this.spawnBurstParticles(ev.x, ev.y, ev.element, ev.big ? 22 : 16);
           this.addShake(ev.big ? 7.5 : 4.5);
           break;
         }
@@ -2213,6 +2878,84 @@ export class BattleScene {
     slot.swapElapsedMs = 0;
   }
 
+  private spawnEmpPillar(tx: number, ty: number): void {
+    let slot = this.empPillarPool[0]!;
+    let minLife = Number.POSITIVE_INFINITY;
+    for (let i = 0; i < this.empPillarPool.length; i++) {
+      const cand = this.empPillarPool[i]!;
+      if (cand.lifeMs <= 0) {
+        slot = cand;
+        break;
+      }
+      if (cand.lifeMs < minLife) {
+        minLife = cand.lifeMs;
+        slot = cand;
+      }
+    }
+
+    const pillarH = Math.max(320, ty + 48);
+    const depthBoost = Math.max(0, Math.min(0.36, (ty / WALL_Y) * 0.36));
+    slot.targetX = tx;
+    slot.targetY = ty;
+    slot.baseScaleX = 0.94 + depthBoost + this.rand() * 0.16;
+    slot.baseScaleY = pillarH / 310;
+    slot.ringTargetScale = 0.95 + this.rand() * 0.2;
+    slot.strobeSeed = this.rand() * 10;
+    slot.lifeMs = 240;
+    slot.maxLifeMs = 240;
+
+    slot.pillar.position.set(tx, ty);
+    slot.pillar.scale.set(slot.baseScaleX * 1.28, slot.baseScaleY * 0.45);
+    slot.pillar.alpha = 1;
+    slot.pillar.visible = true;
+
+    slot.coreFlash.position.set(tx, ty);
+    slot.coreFlash.scale.set(-slot.baseScaleX * 0.85, slot.baseScaleY * 0.45);
+    slot.coreFlash.alpha = 0.9;
+    slot.coreFlash.visible = true;
+
+    slot.groundSpot.position.set(tx, ty + 2);
+    slot.groundSpot.tint = 0x8b5cf6;
+    slot.groundSpot.scale.set(1.15, 0.52);
+    slot.groundSpot.alpha = 0.92;
+    slot.groundSpot.visible = true;
+
+    slot.ringContainer.position.set(tx, ty + 2);
+    slot.ringContainer.visible = true;
+    slot.groundRing.scale.set(0.28);
+    slot.groundRing.alpha = 0.96;
+    slot.groundRing.tint = 0x93c5fd;
+
+    this.spawnGroundLight(tx, ty, 'electric', 138, 0.72, 280);
+    this.addShake(5.5);
+
+    // 14 high-voltage sparks erupting from lightning strike ground point
+    for (let i = 0; i < 14; i++) {
+      const p = this.acquireParticle();
+      if (!p) break;
+      const angle = this.rand() * Math.PI * 2;
+      const speed = 125 + this.rand() * 195;
+      p.sprite.texture = this.tex(i % 4 === 0 ? 'fx_particle_ember' : 'fx_particle_spark');
+      p.sprite.tint = i % 3 === 0 ? 0xffffff : i % 2 === 0 ? 0xc084fc : 0x38bdf8;
+      p.sprite.blendMode = 'add';
+      p.sprite.position.set(tx + (this.rand() - 0.5) * 14, ty + (this.rand() - 0.5) * 10);
+      p.sprite.rotation = angle;
+      p.sprite.visible = true;
+      p.sprite.alpha = 1;
+      p.baseAlpha = 1;
+      p.vx = Math.cos(angle) * speed;
+      p.vy = Math.sin(angle) * speed * 0.65 - 35;
+      p.gravity = 120;
+      p.drag = 0.89;
+      p.vRot = 0;
+      p.startScale = 0.58 + this.rand() * 0.25;
+      p.endScale = 0.08;
+      p.lifeMs = 220 + this.rand() * 140;
+      p.maxLifeMs = p.lifeMs;
+      p.sprite.scale.set(p.startScale);
+    }
+  }
+
   private spawnExplosionRing(x: number, y: number, radius: number, element: ElementType): void {
     let slot: ActiveRing | undefined;
     for (let i = 0; i < this.ringPool.length; i++) {
@@ -2224,25 +2967,55 @@ export class BattleScene {
     if (!slot) slot = this.ringPool[0]!;
 
     const tint = ELEMENT_TINT[element];
-    const targetScale = Math.max(0.35, (radius * 2.1) / 192);
+    const targetScale = Math.max(0.38, (radius * 2.15) / 192);
     slot.ring.position.set(x, y);
     slot.ring.tint = tint;
     slot.ring.scale.set(targetScale * 0.25);
-    slot.ring.alpha = 0.95;
+    slot.ring.alpha = 0.96;
     slot.ring.visible = true;
 
-    slot.glow.position.set(x, y);
-    slot.glow.rotation = this.rand() * Math.PI * 2;
-    slot.glow.tint = element === 'fire' ? 0xffffff : tint;
-    slot.glow.scale.set(targetScale * 0.42);
-    slot.glow.alpha = 0.94;
-    slot.glow.visible = true;
+    const isWarmVolumetric =
+      element === 'fire' || element === 'ordnance' || element === 'physical';
+    if (isWarmVolumetric) {
+      slot.cloud.texture = this.tex('fx_explosion_glow');
+      slot.cloud.blendMode = 'normal';
+      slot.cloud.tint = 0xffffff;
+    } else if (element === 'ice') {
+      slot.cloud.texture = this.tex('haz_cryo_mist');
+      slot.cloud.blendMode = 'add';
+      slot.cloud.tint = 0xdbf4ff;
+    } else if (element === 'electric') {
+      slot.cloud.texture = this.tex('haz_ball_lightning');
+      slot.cloud.blendMode = 'add';
+      slot.cloud.tint = 0xede9fe;
+    } else {
+      slot.cloud.texture = this.tex('fx_explosion_glow');
+      slot.cloud.blendMode = 'add';
+      slot.cloud.tint = element === 'wind' ? 0x6ee7b7 : 0xf9a8d4;
+    }
+
+    const cloudRefSize = isWarmVolumetric || element === 'wind' || element === 'energy' ? 196 : 160;
+    const cloudBaseScale = Math.max(0.45, (radius * 2.05) / cloudRefSize);
+    slot.cloud.position.set(x, y);
+    slot.cloud.rotation = (this.rand() - 0.5) * 0.7;
+    slot.cloud.scale.set(cloudBaseScale * 0.28);
+    slot.cloud.alpha = 0.6;
+    slot.cloud.visible = true;
+
+    const flashBaseScale = Math.max(0.55, (radius * 2.1) / 128);
+    slot.flash.position.set(x, y);
+    slot.flash.tint = 0xffffff;
+    slot.flash.scale.set(flashBaseScale * 0.45);
+    slot.flash.alpha = 0.96;
+    slot.flash.visible = true;
 
     slot.startScale = targetScale * 0.25;
-    slot.endScale = targetScale * 1.08;
-    slot.glowMaxScale = Math.max(0.52, (radius * 2.15) / 160);
-    slot.lifeMs = 300;
-    slot.maxLifeMs = 300;
+    slot.endScale = targetScale * 1.18;
+    slot.cloudBaseScale = cloudBaseScale;
+    slot.flashBaseScale = flashBaseScale;
+    slot.cloudVRot = (this.rand() > 0.5 ? 1 : -1) * (0.65 + this.rand() * 0.85);
+    slot.lifeMs = 450; // 90ms elastic burst + 360ms rolling dissipation
+    slot.maxLifeMs = 450;
   }
 
   private spawnGroundDecal(
@@ -2388,8 +3161,13 @@ export class BattleScene {
 
   private acquireParticle(): ActiveParticle | null {
     for (let i = 0; i < this.particlePool.length; i++) {
-      if (this.particlePool[i]!.lifeMs <= 0) {
-        return this.particlePool[i]!;
+      const p = this.particlePool[i]!;
+      if (p.lifeMs <= 0) {
+        p.spiralAngVel = 0;
+        p.spiralRadiusVel = 0;
+        p.baseAlpha = 1;
+        p.sprite.rotation = 0;
+        return p;
       }
     }
     return null;
@@ -2501,7 +3279,98 @@ export class BattleScene {
   }
 
   private spawnBurstParticles(x: number, y: number, element: ElementType, count: number): void {
-    this.spawnDeathParticles(x, y, element, element === 'ice', count >= 14);
+    const isIce = element === 'ice';
+    const isFire = element === 'fire' || element === 'ordnance' || element === 'physical';
+    const isElec = element === 'electric' || element === 'energy';
+    const isBig = count >= 20;
+
+    for (let i = 0; i < count; i++) {
+      const p = this.acquireParticle();
+      if (!p) break;
+      const angle = (i / count) * Math.PI * 2 + (this.rand() - 0.5) * 0.42;
+      const speed = (isBig ? 135 : 95) + this.rand() * (isBig ? 185 : 135);
+
+      p.sprite.position.set(x + (this.rand() - 0.5) * 16, y + (this.rand() - 0.5) * 16);
+      p.sprite.visible = true;
+      p.sprite.alpha = 1;
+      p.baseAlpha = 1;
+
+      if (isIce) {
+        const isMist = i % 4 === 0;
+        p.sprite.texture = this.tex(isMist ? 'fx_particle_smoke' : 'fx_particle_shard');
+        p.sprite.tint = isMist ? 0x7dd3fc : i % 2 === 0 ? 0x38bdf8 : 0xe0f2fe;
+        p.sprite.blendMode = 'add';
+        p.baseAlpha = isMist ? 0.58 : 0.96;
+        p.vx = Math.cos(angle) * speed * (isMist ? 0.6 : 1.15);
+        p.vy = Math.sin(angle) * speed * (isMist ? 0.6 : 1.0) - (isMist ? 10 : 30);
+        p.gravity = isMist ? 0 : 210;
+        p.drag = 0.94;
+        p.vRot = (this.rand() - 0.5) * 14;
+        p.startScale = isMist ? 0.45 : isBig ? 0.72 : 0.54;
+        p.endScale = isMist ? 0.95 : 0.1;
+        p.lifeMs = 340 + this.rand() * 210;
+      } else if (isFire) {
+        const isSmoke = i % 4 === 0;
+        const isSpark = !isSmoke && i % 2 === 1;
+        p.sprite.texture = this.tex(
+          isSmoke ? 'fx_particle_smoke' : isSpark ? 'fx_particle_spark' : 'fx_particle_ember',
+        );
+        p.sprite.tint = isSmoke
+          ? 0x44403c
+          : i % 3 === 0
+            ? 0xfef08a
+            : 0xf97316;
+        p.sprite.blendMode = isSmoke ? 'normal' : 'add';
+        p.baseAlpha = isSmoke ? 0.62 : 0.98;
+        p.vx = Math.cos(angle) * speed * (isSmoke ? 0.52 : 1.12);
+        p.vy = Math.sin(angle) * speed * (isSmoke ? 0.52 : 1.0) - (isSmoke ? 24 : 20);
+        p.gravity = isSmoke ? -35 : 130;
+        p.drag = isSmoke ? 0.95 : 0.92;
+        p.vRot = isSpark ? 0 : (this.rand() - 0.5) * 8;
+        if (isSpark) p.sprite.rotation = angle;
+        p.startScale = isSmoke ? 0.46 : isBig ? 0.68 : 0.52;
+        p.endScale = isSmoke ? 1.15 : 0.08;
+        p.lifeMs = (isSmoke ? 440 : 320) + this.rand() * 200;
+      } else if (isElec) {
+        p.sprite.texture = this.tex(i % 3 === 0 ? 'fx_particle_ember' : 'fx_particle_spark');
+        p.sprite.tint =
+          element === 'energy'
+            ? i % 2 === 0
+              ? 0xf472b6
+              : 0xffffff
+            : i % 3 === 0
+              ? 0xffffff
+              : i % 2 === 0
+                ? 0xc084fc
+                : 0x38bdf8;
+        p.sprite.blendMode = 'add';
+        p.vx = Math.cos(angle) * speed * 1.4;
+        p.vy = Math.sin(angle) * speed * 1.4;
+        p.gravity = 0;
+        p.drag = 0.88;
+        p.vRot = 0;
+        p.sprite.rotation = angle;
+        p.startScale = isBig ? 0.78 : 0.58;
+        p.endScale = 0.1;
+        p.lifeMs = 220 + this.rand() * 140;
+      } else {
+        p.sprite.texture = this.tex(i % 2 === 0 ? 'fx_particle_spark' : 'fx_particle_shard');
+        p.sprite.tint = ELEMENT_TINT[element];
+        p.sprite.blendMode = 'add';
+        p.vx = Math.cos(angle) * speed;
+        p.vy = Math.sin(angle) * speed;
+        p.gravity = 0;
+        p.drag = 0.92;
+        p.vRot = (this.rand() - 0.5) * 10;
+        p.startScale = 0.54;
+        p.endScale = 0.08;
+        p.lifeMs = 300 + this.rand() * 160;
+      }
+
+      p.maxLifeMs = p.lifeMs;
+      p.sprite.alpha = p.baseAlpha;
+      p.sprite.scale.set(p.startScale);
+    }
   }
 
   private spawnDamageText(popup: DamagePopup): void {
@@ -2595,6 +3464,54 @@ export class BattleScene {
     }
   }
 
+  private updateEmpPillars(dtMs: number): void {
+    for (let i = 0; i < this.empPillarPool.length; i++) {
+      const e = this.empPillarPool[i]!;
+      if (e.lifeMs <= 0) continue;
+      e.lifeMs -= dtMs;
+      if (e.lifeMs <= 0) {
+        e.pillar.visible = false;
+        e.coreFlash.visible = false;
+        e.groundSpot.visible = false;
+        e.ringContainer.visible = false;
+        continue;
+      }
+      const elapsed = e.maxLifeMs - e.lifeMs;
+      const p = elapsed / e.maxLifeMs;
+
+      // Instant sky-slam in first 30ms, then 220ms high-voltage strobe flicker
+      const slamT = Math.min(1, elapsed / 30);
+      const slamEase = 1 - (1 - slamT) * (1 - slamT);
+      const tailFade = elapsed > 210 ? Math.max(0, 1 - (elapsed - 210) / 30) : 1;
+      const strobePhase = Math.floor(elapsed / 26);
+      const strobeHigh = (strobePhase & 1) === 0;
+      const flip = ((strobePhase >> 1) & 1) === 0 ? 1 : -1;
+      const jitterX = 0.88 + this.rand() * 0.34;
+
+      const curScaleY = e.baseScaleY * (0.45 + 0.55 * slamEase);
+      e.pillar.position.set(e.targetX + (this.rand() - 0.5) * 4, e.targetY);
+      e.pillar.scale.set(flip * e.baseScaleX * jitterX * (1.2 - 0.2 * slamEase), curScaleY);
+      e.pillar.alpha = (strobeHigh ? 1.0 : 0.44) * tailFade;
+
+      e.coreFlash.position.set(e.targetX + (this.rand() - 0.5) * 5, e.targetY);
+      e.coreFlash.scale.set(-flip * e.baseScaleX * (0.72 + 0.25 * this.rand()), curScaleY);
+      e.coreFlash.alpha = (strobeHigh ? 0.92 : 0.32) * tailFade;
+
+      // Ground purple-blue ionized bright spot
+      const spotScale = (1.1 + 0.45 * p) * (strobeHigh ? 1.08 : 0.92);
+      e.groundSpot.position.set(e.targetX, e.targetY + 2);
+      e.groundSpot.tint = strobeHigh ? 0x60a5fa : 0x8b5cf6;
+      e.groundSpot.scale.set(spotScale, spotScale * 0.46);
+      e.groundSpot.alpha = (1 - p * 0.85) * 0.88;
+
+      // Perspective expanding shock electric ring on ground
+      const ringEase = 1 - (1 - p) * (1 - p);
+      e.groundRing.scale.set(0.28 + e.ringTargetScale * ringEase);
+      e.groundRing.alpha = Math.max(0, (1 - p) * 0.95);
+      e.groundRing.rotation += dtMs * 0.008;
+    }
+  }
+
   private updateArcs(dtMs: number): void {
     for (let i = 0; i < this.arcPool.length; i++) {
       const a = this.arcPool[i]!;
@@ -2614,22 +3531,53 @@ export class BattleScene {
     }
   }
 
-  private updateRings(dtMs: number): void {
+  private updateRings(dtMs: number, dtSec: number): void {
     for (let i = 0; i < this.ringPool.length; i++) {
       const r = this.ringPool[i]!;
       if (r.lifeMs <= 0) continue;
       r.lifeMs -= dtMs;
       if (r.lifeMs <= 0) {
         r.ring.visible = false;
-        r.glow.visible = false;
+        r.cloud.visible = false;
+        r.flash.visible = false;
         continue;
       }
-      const progress = 1 - r.lifeMs / r.maxLifeMs;
-      const easeOut = 1 - (1 - progress) * (1 - progress);
-      r.ring.scale.set(r.startScale + (r.endScale - r.startScale) * easeOut);
-      r.ring.alpha = Math.max(0, 1 - progress);
-      r.glow.scale.set(r.glowMaxScale * (0.45 + 0.55 * easeOut));
-      r.glow.alpha = Math.max(0, (1 - progress) * 0.85);
+      const elapsed = r.maxLifeMs - r.lifeMs;
+
+      // Shockwave ring expands swiftly in first 340ms
+      const ringP = Math.min(1, elapsed / 340);
+      const ringEase = 1 - (1 - ringP) * (1 - ringP);
+      r.ring.scale.set(r.startScale + (r.endScale - r.startScale) * ringEase);
+      r.ring.alpha = Math.max(0, 1 - ringP);
+
+      // Hand-painted volumetric explosion cloud: 90ms elastic burst (0.28 -> 1.32) + instant white flash + 360ms rolling fade
+      if (elapsed <= 90) {
+        const u = elapsed / 90;
+        const c1 = 1.45;
+        const c3 = c1 + 1;
+        const backOut = 1 + c3 * Math.pow(u - 1, 3) + c1 * Math.pow(u - 1, 2);
+        const mult = 0.28 + (1.32 - 0.28) * backOut;
+        r.cloud.scale.set(r.cloudBaseScale * mult);
+        r.cloud.alpha = Math.min(1, 0.55 + u * 0.65);
+
+        r.flash.visible = true;
+        r.flash.scale.set(r.flashBaseScale * (0.45 + 0.85 * Math.sin(u * Math.PI * 0.65)));
+        r.flash.alpha = 0.96 * (1 - u * 0.22);
+      } else {
+        const v = Math.min(1, (elapsed - 90) / 360);
+        const mult = 1.32 + 0.22 * v;
+        r.cloud.scale.set(r.cloudBaseScale * mult);
+        r.cloud.rotation += r.cloudVRot * dtSec;
+        r.cloud.alpha = Math.max(0, (1 - v) * (1 - v * 0.35));
+
+        if (v < 0.24) {
+          r.flash.visible = true;
+          r.flash.scale.set(r.flashBaseScale * (1.28 + v * 0.8));
+          r.flash.alpha = Math.max(0, (1 - v / 0.24) * 0.72);
+        } else {
+          r.flash.visible = false;
+        }
+      }
     }
   }
 
@@ -2659,17 +3607,27 @@ export class BattleScene {
         p.sprite.visible = false;
         continue;
       }
-      p.vy += p.gravity * dtSec;
-      p.vx *= dragStep;
-      p.vy *= dragStep;
-      p.sprite.x += p.vx * dtSec;
-      p.sprite.y += p.vy * dtSec;
-      p.sprite.rotation += p.vRot * dtSec;
+
+      if (p.spiralAngVel !== 0) {
+        p.spiralAngle += p.spiralAngVel * dtSec;
+        p.spiralRadius += p.spiralRadiusVel * dtSec;
+        p.sprite.x = p.spiralCenterX + Math.cos(p.spiralAngle) * p.spiralRadius;
+        p.sprite.y += p.vy * dtSec;
+        p.sprite.rotation += p.vRot * dtSec;
+      } else {
+        p.vy += p.gravity * dtSec;
+        p.vx *= dragStep;
+        p.vy *= dragStep;
+        p.sprite.x += p.vx * dtSec;
+        p.sprite.y += p.vy * dtSec;
+        p.sprite.rotation += p.vRot * dtSec;
+      }
 
       const progress = 1 - p.lifeMs / p.maxLifeMs;
       const scale = p.startScale + (p.endScale - p.startScale) * progress;
       p.sprite.scale.set(scale);
-      p.sprite.alpha = Math.max(0, 1 - progress * progress);
+      const depthBoost = p.spiralAngVel !== 0 ? 0.72 + 0.28 * Math.sin(p.spiralAngle) : 1;
+      p.sprite.alpha = Math.max(0, p.baseAlpha * depthBoost * (1 - progress * progress));
     }
   }
 

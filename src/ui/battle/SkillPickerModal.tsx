@@ -1,5 +1,15 @@
-import type { CardId } from '../../data';
+import { useState } from 'react';
+import {
+  ACTIVE_SKILL_MAP,
+  GUN_UPGRADE_MAP,
+  SKILL_UPGRADE_MAP,
+  SYNERGY_MAP,
+  type CardId,
+  type SkillUpgradeId,
+  type SynergyId,
+} from '../../data';
 import type { SkillOffer } from '../../engine/types';
+import { skillIconUrl, type SkillIconId } from '../../scene/atlasManifest';
 import {
   IconCardGlyph,
   IconChevronUp,
@@ -27,6 +37,85 @@ const KIND_LABELS: Readonly<Record<SkillOffer['kind'], string>> = {
   fallback: '战地补给',
 };
 
+/** Representative full-color skill icon mapping for all 24 synergies (compile-time exhaustive). */
+export const SYNERGY_ICON_MAP: Readonly<Record<SynergyId, SkillIconId>> = {
+  syn_spread_fire: 'thermobaric',
+  syn_thermo_nova: 'thermobaric',
+  syn_frost_rifle: 'dry_ice',
+  syn_ice_shatter: 'dry_ice',
+  syn_volt_rifle: 'emp_strike',
+  syn_arc_storm: 'emp_strike',
+  syn_melt_focus: 'beam_ray',
+  syn_prism_beam: 'beam_ray',
+  syn_overcharge_beam: 'beam_ray',
+  syn_fire_tornado: 'cyclone',
+  syn_blizzard_vortex: 'cyclone',
+  syn_thunder_vortex: 'cyclone',
+  syn_scorched_convoy: 'armored_car',
+  syn_cryo_plow: 'armored_car',
+  syn_tesla_ram: 'armored_car',
+  syn_napalm_drone: 'drone_strike',
+  syn_cryo_drone: 'drone_strike',
+  syn_emp_swarm: 'drone_strike',
+  syn_gatling_overdrive: 'gun',
+  syn_shrapnel_storm: 'gun',
+  syn_orbital_laser: 'beam_ray',
+  syn_wind_blade: 'cyclone',
+  syn_doomsday_convoy: 'armored_car',
+  syn_elemental_chaos: 'beam_ray',
+};
+
+export function resolveSynergySkillIcon(synergyId: SynergyId): SkillIconId {
+  const mapped = SYNERGY_ICON_MAP[synergyId];
+  if (mapped) return mapped;
+  const def = SYNERGY_MAP[synergyId];
+  if (def) {
+    for (const prereq of def.prereqs) {
+      if (prereq in ACTIVE_SKILL_MAP) return prereq as SkillIconId;
+      const skillUp = SKILL_UPGRADE_MAP[prereq as SkillUpgradeId];
+      if (skillUp) return skillUp.skillId;
+    }
+    if (def.prereqs.some((prereq) => prereq in GUN_UPGRADE_MAP)) {
+      return 'gun';
+    }
+  }
+  return 'beam_ray';
+}
+
+export function resolveCardSkillIcon(cardId: string): SkillIconId | null {
+  if (cardId in ACTIVE_SKILL_MAP) {
+    return cardId as SkillIconId;
+  }
+  const skillUp = SKILL_UPGRADE_MAP[cardId as SkillUpgradeId];
+  if (skillUp) {
+    return skillUp.skillId;
+  }
+  if (cardId in GUN_UPGRADE_MAP) {
+    return 'gun';
+  }
+  if (cardId in SYNERGY_MAP) {
+    return resolveSynergySkillIcon(cardId as SynergyId);
+  }
+  return null;
+}
+
+export function resolveOfferSkillIcon(offer: SkillOffer): SkillIconId | null {
+  switch (offer.kind) {
+    case 'active_skill':
+      return offer.cardId in ACTIVE_SKILL_MAP ? (offer.cardId as SkillIconId) : null;
+    case 'skill_upgrade':
+      if (offer.parentSkillId) return offer.parentSkillId;
+      return SKILL_UPGRADE_MAP[offer.cardId as SkillUpgradeId]?.skillId ?? null;
+    case 'gun_upgrade':
+      return 'gun';
+    case 'synergy':
+      return resolveSynergySkillIcon(offer.cardId as SynergyId);
+    case 'fallback':
+    default:
+      return null;
+  }
+}
+
 export function SkillPickerModal({
   offers,
   level,
@@ -35,7 +124,13 @@ export function SkillPickerModal({
   onPick,
   onReroll,
 }: SkillPickerModalProps) {
+  const [failedSrcs, setFailedSrcs] = useState<Record<string, true>>({});
+
   if (offers.length === 0) return null;
+
+  const markFailed = (src: string) => {
+    setFailedSrcs((prev) => (prev[src] ? prev : { ...prev, [src]: true }));
+  };
 
   return (
     <div
@@ -60,7 +155,10 @@ export function SkillPickerModal({
           {offers.map((offer, idx) => {
             const isSynergy = offer.kind === 'synergy' || offer.rarity === 'gold';
             const elemVis = offer.element ? ELEMENT_VISUALS[offer.element] : null;
-            const customGlyph = !isSynergy ? IconCardGlyph({ cardId: offer.cardId, size: 20 }) : null;
+            const skillIconId = resolveOfferSkillIcon(offer);
+            const iconSrc = skillIconId ? skillIconUrl(skillIconId) : null;
+            const showArt = Boolean(iconSrc && !failedSrcs[iconSrc]);
+            const customGlyph = !isSynergy ? IconCardGlyph({ cardId: offer.cardId, size: 26 }) : null;
             const accentColor =
               offer.kind === 'gun_upgrade'
                 ? offer.rarity === 'purple'
@@ -96,40 +194,41 @@ export function SkillPickerModal({
                 <div className="df-offer-top">
                   <div className="df-offer-title-row">
                     <span
-                      className={`df-offer-icon ${isSynergy ? 'is-synergy' : ''}`}
-                      style={
-                        isSynergy
-                          ? {
-                              background: 'radial-gradient(circle, rgba(250, 204, 21, 0.35), rgba(180, 83, 9, 0.25))',
-                              border: '1.5px solid #facc15',
-                              boxShadow: '0 0 16px rgba(250, 204, 21, 0.5)',
-                            }
-                          : customGlyph
-                            ? {
-                                background: `radial-gradient(circle, ${accentColor}30, rgba(11, 17, 29, 0.92))`,
-                                border: `1.5px solid ${accentColor}99`,
-                                boxShadow: `0 0 12px ${accentColor}38`,
-                              }
-                            : elemVis
-                              ? {
-                                  background: `radial-gradient(circle, ${elemVis.bg}, rgba(11, 17, 29, 0.92))`,
-                                  border: `1.5px solid ${elemVis.border}`,
-                                  boxShadow: `0 0 12px ${elemVis.color}38`,
-                                }
-                              : {
-                                  background: 'rgba(148, 163, 184, 0.16)',
-                                  border: '1.5px solid rgba(148, 163, 184, 0.45)',
-                                }
-                      }
+                      className={`df-offer-icon rarity-${offer.rarity} ${isSynergy ? 'is-synergy' : ''} ${showArt ? 'has-art' : ''}`}
                     >
-                      {isSynergy ? (
-                        <IconSparkle size={20} color="#fde047" />
-                      ) : customGlyph ? (
-                        customGlyph
-                      ) : offer.element ? (
-                        <IconElement element={offer.element} size={20} color={elemVis?.color} />
-                      ) : (
-                        <IconElement element="physical" size={18} color="#e2e8f0" />
+                      <span
+                        className="df-offer-icon-inner"
+                        style={
+                          !showArt
+                            ? {
+                                background: isSynergy
+                                  ? 'radial-gradient(circle, rgba(250, 204, 21, 0.35), rgba(120, 53, 15, 0.72))'
+                                  : `radial-gradient(circle, ${accentColor}34, rgba(11, 17, 29, 0.96))`,
+                              }
+                            : undefined
+                        }
+                      >
+                        {showArt && iconSrc ? (
+                          <img
+                            src={iconSrc}
+                            alt={offer.title}
+                            className="df-offer-icon-img"
+                            onError={() => markFailed(iconSrc)}
+                          />
+                        ) : isSynergy ? (
+                          <IconSparkle size={26} color="#fde047" />
+                        ) : customGlyph ? (
+                          customGlyph
+                        ) : offer.element ? (
+                          <IconElement element={offer.element} size={26} color={elemVis?.color} />
+                        ) : (
+                          <IconElement element="physical" size={24} color="#e2e8f0" />
+                        )}
+                      </span>
+                      {isSynergy && (
+                        <span className="df-offer-icon-star" aria-hidden="true">
+                          <IconSparkle size={11} color="#1c1002" />
+                        </span>
                       )}
                     </span>
 

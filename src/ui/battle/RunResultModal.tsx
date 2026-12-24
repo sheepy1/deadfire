@@ -1,6 +1,14 @@
-import { useMemo, type ReactNode } from 'react';
-import { ACTIVE_SKILL_MAP, STAGE_MAP, SYNERGY_MAP, type ActiveSkillId, type SynergyId } from '../../data';
+import { useMemo, useState, type ReactNode } from 'react';
+import {
+  ACTIVE_SKILL_MAP,
+  GUN_UPGRADE_MAP,
+  STAGE_MAP,
+  SYNERGY_MAP,
+  type ActiveSkillId,
+  type SynergyId,
+} from '../../data';
 import type { RunSummary } from '../../engine/types';
+import { skillIconUrl, type SkillIconId } from '../../scene/atlasManifest';
 import {
   IconBlueprint,
   IconCoreModule,
@@ -18,6 +26,7 @@ import {
   IconWashStone,
 } from '../lobby/TacticalIcons';
 import { formatCompact, formatDuration, resolveDamageSource } from './battleMeta';
+import { SYNERGY_ICON_MAP } from './SkillPickerModal';
 import './battle.css';
 
 export interface RunResultRewards {
@@ -46,6 +55,28 @@ export interface RunResultModalProps {
   onNextStage?: () => void;
   onLobby: () => void;
   onOpenBoards: () => void;
+}
+
+function resolveDamageSourceSkillIcon(sourceKey: string): SkillIconId | null {
+  if (
+    sourceKey === 'gun' ||
+    sourceKey === 'main_gun' ||
+    sourceKey === 'rifle' ||
+    sourceKey in GUN_UPGRADE_MAP
+  ) {
+    return 'gun';
+  }
+  if (sourceKey in ACTIVE_SKILL_MAP) {
+    return sourceKey as SkillIconId;
+  }
+  const synIcon = SYNERGY_ICON_MAP[sourceKey as SynergyId];
+  if (synIcon) {
+    return synIcon;
+  }
+  if (sourceKey === 'elemental_chaos') {
+    return 'beam_ray';
+  }
+  return null;
 }
 
 function renderDamageSourceIcon(sourceKey: string, color: string): ReactNode {
@@ -87,6 +118,11 @@ export function RunResultModal({
   onLobby,
   onOpenBoards,
 }: RunResultModalProps) {
+  const [failedSrcs, setFailedSrcs] = useState<Record<string, true>>({});
+  const markFailed = (src: string) => {
+    setFailedSrcs((prev) => (prev[src] ? prev : { ...prev, [src]: true }));
+  };
+
   const stageDef = STAGE_MAP[summary.stageId];
   const isEndless = summary.mode === 'endless';
   const showVictoryTone = summary.victory || (isEndless && summary.wavesCleared > 0);
@@ -261,30 +297,62 @@ export function RunResultModal({
               </span>
             </h3>
             <div className="df-dmg-list">
-              {damageRows.map((row) => (
-                <div key={row.key} className="df-dmg-row">
-                  <div className="df-dmg-row-meta">
-                    <span className="df-dmg-source-name">
-                      {renderDamageSourceIcon(row.key, row.color)}
-                      <span>{row.label}</span>
-                    </span>
-                    <span className="df-dmg-source-val">
-                      {formatCompact(row.dmg)}{' '}
-                      <span style={{ color: row.color }}>({row.pct.toFixed(1)}%)</span>
-                    </span>
-                  </div>
-                  <div className="df-dmg-bar-track">
-                    <div
-                      className="df-dmg-bar-fill"
+              {damageRows.map((row) => {
+                const iconId = resolveDamageSourceSkillIcon(row.key);
+                const iconSrc = iconId ? skillIconUrl(iconId) : null;
+                const showArt = Boolean(iconSrc && !failedSrcs[iconSrc]);
+                const isSynergy = row.key in SYNERGY_MAP || row.key === 'elemental_chaos';
+
+                return (
+                  <div key={row.key} className="df-dmg-row">
+                    <span
+                      className={`df-dmg-icon-frame ${isSynergy ? 'is-synergy' : ''} ${showArt ? 'has-art' : 'is-vector'}`}
                       style={{
-                        width: `${Math.max(3, row.pct)}%`,
-                        background: `linear-gradient(90deg, ${row.color}aa 0%, ${row.color} 100%)`,
-                        boxShadow: `0 0 8px ${row.color}66`,
+                        borderColor: isSynergy ? '#facc15' : `${row.color}88`,
+                        background: showArt ? '#090f1c' : `${row.color}1c`,
                       }}
-                    />
+                    >
+                      {showArt && iconSrc ? (
+                        <img
+                          src={iconSrc}
+                          alt={row.label}
+                          className="df-dmg-icon-img"
+                          onError={() => markFailed(iconSrc)}
+                        />
+                      ) : (
+                        renderDamageSourceIcon(row.key, row.color)
+                      )}
+                      {isSynergy && showArt && (
+                        <span className="df-dmg-icon-star" aria-hidden="true">
+                          <IconSparkle size={7} color="#1c1002" />
+                        </span>
+                      )}
+                    </span>
+
+                    <div className="df-dmg-row-body">
+                      <div className="df-dmg-row-meta">
+                        <span className="df-dmg-source-name">
+                          <span>{row.label}</span>
+                        </span>
+                        <span className="df-dmg-source-val">
+                          {formatCompact(row.dmg)}{' '}
+                          <span style={{ color: row.color }}>({row.pct.toFixed(1)}%)</span>
+                        </span>
+                      </div>
+                      <div className="df-dmg-bar-track">
+                        <div
+                          className="df-dmg-bar-fill"
+                          style={{
+                            width: `${Math.max(3, row.pct)}%`,
+                            background: `linear-gradient(90deg, ${row.color}aa 0%, ${row.color} 100%)`,
+                            boxShadow: `0 0 8px ${row.color}66`,
+                          }}
+                        />
+                      </div>
+                    </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </section>
         )}
