@@ -4,15 +4,18 @@ import {
   BASE_STATS,
   COMBAT_ZONES,
   EQUIP_SLOTS,
+  GEM_AFFIX_MAP,
   SKILL_UPGRADES,
   SKILL_UPGRADE_MAP,
   STAGE_MAP,
   STAGES,
   computeCarTriggerY,
+  equipUnlockedSockets,
   type ActiveSkillId,
   type CardId,
   type CoreId,
   type EquipSlot,
+  type GemAffixId,
   type GunSkinId,
   type SkillUpgradeId,
 } from '../data';
@@ -56,7 +59,7 @@ const ARCHETYPE_PREFS: Record<
   ArchetypeId,
   {
     core: CoreId;
-    elemGem: 'fire_dmg' | 'ice_dmg' | 'electric_dmg' | 'energy_dmg' | 'ordnance_dmg';
+    elemGem: GemAffixId;
     priorityCards: readonly CardId[];
   }
 > = {
@@ -113,7 +116,7 @@ const ARCHETYPE_PREFS: Record<
   },
   electric: {
     core: 'core_emp',
-    elemGem: 'electric_dmg',
+    elemGem: 'elec_dmg',
     priorityCards: [
       'syn_volt_rifle',
       'syn_arc_storm',
@@ -252,53 +255,80 @@ export function buildTierStats(
   const addGem = (
     slot: EquipSlot,
     rarity: GemInstance['rarity'],
-    affixId: GemInstance['affixId'],
+    affixId: GemAffixId,
     value: number,
   ) => {
+    const def = GEM_AFFIX_MAP[affixId];
+    if (!def) {
+      throw new Error(`Unknown gem affixId: ${String(affixId)}`);
+    }
+    if (!def.slots.includes(slot)) {
+      throw new Error(
+        `Illegal gem slot '${slot}' for affix '${affixId}' (allowed: ${def.slots.join(', ')})`,
+      );
+    }
+    if (def.values[rarity] === undefined) {
+      throw new Error(`Illegal gem rarity '${rarity}' for affix '${affixId}'`);
+    }
     const uid = `sim_g_${gems.length}`;
     gems.push({ uid, slot, rarity, affixId, value, locked: true });
     const sockets = profile.equipment[slot].sockets;
     const emptyIdx = sockets.findIndex((s) => s === null);
-    if (emptyIdx >= 0) sockets[emptyIdx] = uid;
+    if (emptyIdx < 0) {
+      throw new Error(`No open socket remaining in slot '${slot}' for affix '${affixId}'`);
+    }
+    sockets[emptyIdx] = uid;
+  };
+
+  const addElemGem = (rarity: GemInstance['rarity'], affixId: GemAffixId, value: number) => {
+    const def = GEM_AFFIX_MAP[affixId];
+    if (!def) {
+      throw new Error(`Unknown elemental gem affixId: ${String(affixId)}`);
+    }
+    const legalSlot = def.slots.find((slot) =>
+      profile.equipment[slot].sockets.some((s) => s === null),
+    );
+    if (!legalSlot) {
+      throw new Error(`No legal slot with open socket for elemental affix '${affixId}'`);
+    }
+    addGem(legalSlot, rarity, affixId, value);
   };
 
   if (tier === 'early') {
-    atkLv = 5;
-    defLv = 4;
-    wallLv = 5;
+    // Chapter 2 progression (~125 blueprints from Ch1 S1-5, ~113 ATK entering S6-10)
+    atkLv = 3;
+    defLv = 2;
+    wallLv = 3;
     skin = 'standard_rifle';
     core = opts?.coreOverride !== undefined ? opts.coreOverride : 'core_thermo';
-    addGem('weapon', 'epic', 'atk_flat', 45);
-    addGem('helmet', 'epic', 'crit_rate', 6);
-    addGem('armor', 'epic', 'wall_hp_flat', 600);
-    addGem('bracer', 'epic', 'atk_pct', 12);
-    addGem('boots', 'epic', 'cd_reduce', 6);
-    addGem('greaves', 'epic', 'boss_dmg', 22);
+    addGem('weapon', 'common', 'atk_flat', 12);
+    addGem('helmet', 'common', 'crit_rate', 2);
+    addGem('armor', 'rare', 'wall_hp_flat', 320);
+    addGem('bracer', 'common', 'atk_pct', 4);
+    addGem('boots', 'common', 'cd_reduce', 2);
+    addGem('greaves', 'common', 'boss_dmg', 8);
   } else if (tier === 'mid') {
-    atkLv = 16;
+    // Chapter 3-4 progression (~680 blueprints from S1-15, ~521 ATK matching S15 recommendedAtk=530)
+    atkLv = 14;
     defLv = 12;
     wallLv = 14;
     skin = 'pulse_carbine';
     core = opts?.coreOverride !== undefined ? opts.coreOverride : ARCHETYPE_PREFS[archetype].core;
-    addGem('weapon', 'legendary', 'atk_flat', 85);
-    addGem('weapon', 'legendary', 'atk_pct', 18);
-    addGem('weapon', 'legendary', 'boss_dmg', 35);
-    addGem('helmet', 'legendary', 'crit_rate', 9);
-    addGem('helmet', 'legendary', 'cd_reduce', 9);
-    addGem('helmet', 'legendary', 'crit_dmg', 48);
-    addGem('armor', 'legendary', 'wall_hp_flat', 1100);
-    addGem('armor', 'legendary', 'kill_heal_wall', 14);
-    addGem('armor', 'legendary', 'wave_heal_pct', 5.5);
-    addGem('bracer', 'legendary', 'atk_pct', 18);
-    addGem('bracer', 'legendary', 'gun_pierce_plus', 1);
-    addGem('bracer', 'legendary', 'debuff_dmg', 28);
-    addGem('boots', 'legendary', 'cd_reduce', 9);
-    addGem('boots', 'legendary', 'status_dur', 45);
-    addGem('boots', 'legendary', 'teleport_chance', 3.0);
-    addGem('greaves', 'legendary', 'close_range_dmg', 32);
-    addGem('greaves', 'legendary', 'execute_chance', 1.8);
+    addGem('weapon', 'rare', 'atk_flat', 24);
+    addGem('weapon', 'rare', 'atk_pct', 7);
+    addGem('helmet', 'rare', 'crit_rate', 4);
+    addGem('helmet', 'rare', 'cd_reduce', 4);
+    addGem('armor', 'epic', 'wall_hp_flat', 600);
+    addGem('armor', 'rare', 'kill_heal_wall', 4);
+    addGem('armor', 'rare', 'wave_heal_pct', 2);
+    addGem('bracer', 'rare', 'atk_pct', 7);
+    addGem('bracer', 'common', 'debuff_dmg', 6);
+    addGem('boots', 'rare', 'cd_reduce', 4);
+    addGem('boots', 'common', 'status_dur', 10);
+    addGem('greaves', 'rare', 'boss_dmg', 14);
+    addGem('greaves', 'common', 'close_range_dmg', 6);
     if (!opts?.neutralElement) {
-      addGem('greaves', 'legendary', ARCHETYPE_PREFS[archetype].elemGem, 28);
+      addElemGem('rare', ARCHETYPE_PREFS[archetype].elemGem, 11);
     }
   } else if (tier === 'endgame') {
     atkLv = 34;
@@ -310,13 +340,10 @@ export function buildTierStats(
     addGem('weapon', 'mythic', 'atk_pct', 28);
     addGem('weapon', 'mythic', 'boss_dmg', 55);
     addGem('weapon', 'mythic', 'crit_dmg', 75);
-    addGem('weapon', 'mythic', 'atk_flat', 160);
     addGem('helmet', 'mythic', 'crit_rate', 14);
     addGem('helmet', 'mythic', 'cd_reduce', 13);
     addGem('helmet', 'mythic', 'crit_dmg', 75);
-    if (!opts?.neutralElement) {
-      addGem('helmet', 'mythic', ARCHETYPE_PREFS[archetype].elemGem, 42);
-    }
+    addGem('helmet', 'mythic', 'atk_flat', 160);
     addGem('armor', 'mythic', 'wall_hp_flat', 2000);
     addGem('armor', 'mythic', 'wall_immune_hits', 6);
     addGem('armor', 'mythic', 'kill_heal_wall', 24);
@@ -332,11 +359,22 @@ export function buildTierStats(
     addGem('greaves', 'mythic', 'boss_dmg', 55);
     addGem('greaves', 'mythic', 'close_range_dmg', 48);
     addGem('greaves', 'mythic', 'execute_chance', 3.5);
+    if (!opts?.neutralElement) {
+      addElemGem('mythic', ARCHETYPE_PREFS[archetype].elemGem, 42);
+    }
   }
 
   for (const slot of EQUIP_SLOTS) {
     const isAtkSlot = slot === 'weapon' || slot === 'bracer' || slot === 'helmet';
-    profile.equipment[slot].level = isAtkSlot ? atkLv : defLv;
+    const lv = isAtkSlot ? atkLv : defLv;
+    profile.equipment[slot].level = lv;
+    const unlocked = equipUnlockedSockets(lv);
+    const used = profile.equipment[slot].sockets.filter((s) => s !== null).length;
+    if (used > unlocked) {
+      throw new Error(
+        `Tier '${tier}' socketed ${used} gems into '${slot}' (level ${lv} only unlocks ${unlocked})`,
+      );
+    }
   }
   profile.wallLevel = wallLv;
   profile.gems = gems;
@@ -478,6 +516,8 @@ function createBranchLockedPicker(
   ];
 
   return (offers, snap) => {
+    const prereqReady = (snap.pickedCards[targetPrereq] ?? 0) > 0;
+    const t3Owned = (snap.pickedCards[targetT3] ?? 0) > 0;
     let bestOffer = offers[0];
     let bestScore = -1e9;
 
@@ -500,11 +540,12 @@ function createBranchLockedPicker(
       } else if (o.cardId === targetT3) {
         score = 5000;
       } else if (o.cardId === targetPrereq) {
-        score = o.currentStacks === 0 ? 3500 : 1800;
+        score = o.currentStacks === 0 ? 4000 : 1800;
       } else if (o.cardId === pair.otherT2) {
         score = 1600;
       } else if (o.cardId === altPrereq) {
-        score = 1200;
+        // Keep altPrereq below gun upgrades & fallbacks until targetT3 is secured so forbiddenT3 never steals the Lv8 milestone slot
+        score = t3Owned ? 1200 : 50;
       } else if (o.kind === 'active_skill') {
         // Avoid diluting the single-skill comparison with other active skills unless forced
         score = -200;
@@ -524,7 +565,17 @@ function createBranchLockedPicker(
       }
     }
 
-    return { offer: bestOffer, wantsReroll: bestScore < 1200 };
+    const prereqOffered = offers.some((o) => o.cardId === targetPrereq);
+    const t3Offered = offers.some((o) => o.cardId === targetT3);
+    // Reserve at least 1 of the 2 free rerolls strictly for rolling targetT3 once prereqReady is true
+    const wantsReroll =
+      (!prereqReady && !prereqOffered && snap.level >= 4 && snap.rerollsLeft >= 2) ||
+      (prereqReady &&
+        !t3Owned &&
+        !t3Offered &&
+        (snap.level >= 7 || (snap.level >= 5 && snap.rerollsLeft >= 2)));
+
+    return { offer: bestOffer, wantsReroll };
   };
 }
 
@@ -984,7 +1035,10 @@ function createAccumulator(): TelemetryAccumulator {
   };
 }
 
-function mergeTelemetry(acc: TelemetryAccumulator, t: RunTelemetry): void {
+function mergeTelemetry(
+  acc: TelemetryAccumulator,
+  t: TelemetryAccumulator | RunTelemetry,
+): void {
   acc.nonSummonedKillYSum += t.nonSummonedKillYSum;
   acc.nonSummonedKillCount += t.nonSummonedKillCount;
   acc.totalKills += t.totalKills;
@@ -1111,13 +1165,15 @@ function runRangedCoverageBench(): {
   }
 
   // 2. Stage 20 white-board range (gunRangeBonusPct = 0, effectiveGunTriggerY = 260, no active skills)
-  //    with sufficient wallHp & calibrated ATK so boss_meltdown spawns lava_orbs and gun intercepts 100%
+  //    at Stage 20 recommendedAtk (1100) so boss_meltdown spawns lava_orbs and gun intercepts 100%
   const baseBlank = buildTierStats('blank', 'fire');
   const stage20WhiteboardRangeStats: CombatStats = {
     ...baseBlank,
-    atk: 1950,
-    maxWallHp: 120000,
-    gunFireRateMult: 1.5,
+    atk: STAGE_MAP[20].recommendedAtk,
+    maxWallHp: 60000,
+    critRate: 0.25,
+    critDmg: 1.9,
+    gunFireRateMult: 1.4,
     gunStartVolley: 1,
     gunStartMaxHits: 2,
     gunRangeBonusPct: 0,
@@ -1346,6 +1402,9 @@ function runT3PairBenchmark(
     const skillDpsB = skillDpsBSum / Math.max(1, totalRuns);
     const gapPct = (Math.abs(dpsA - dpsB) / Math.max(1, Math.max(dpsA, dpsB))) * 100;
 
+    const t3PickRateA = Number(((pickedACount / Math.max(1, totalRuns)) * 100).toFixed(0));
+    const t3PickRateB = Number(((pickedBCount / Math.max(1, totalRuns)) * 100).toFixed(0));
+
     rows.push({
       skillId: pair.skillId,
       branchA: pair.branchA,
@@ -1355,9 +1414,9 @@ function runT3PairBenchmark(
       skillDpsA: Math.round(skillDpsA),
       skillDpsB: Math.round(skillDpsB),
       gapPct: Number(gapPct.toFixed(1)),
-      t3PickRateA: Number(((pickedACount / Math.max(1, totalRuns)) * 100).toFixed(0)),
-      t3PickRateB: Number(((pickedBCount / Math.max(1, totalRuns)) * 100).toFixed(0)),
-      passed: gapPct <= 20,
+      t3PickRateA,
+      t3PickRateB,
+      passed: gapPct <= 20 && t3PickRateA >= 80 && t3PickRateB >= 80,
     });
   }
 
@@ -1371,6 +1430,7 @@ function buildNineGateReport(params: {
   midMatchedAcc: TelemetryAccumulator;
   endgameAcc: TelemetryAccumulator | null;
   globalAcc: TelemetryAccumulator;
+  allRunsAcc?: TelemetryAccumulator;
   firstShot: { avgSec: number; maxSec: number };
   branchBuild: { ratePct: number; samples: number; t3RatePct: number; synRatePct: number };
   archBench: { cvPct: number; rows: ArchetypeBenchRow[] };
@@ -1394,6 +1454,7 @@ function buildNineGateReport(params: {
     t3Bench,
     rangedCov,
   } = params;
+  const hardGuardAcc = params.allRunsAcc ?? globalAcc;
 
   const avgKillYBlank =
     blankAcc.nonSummonedKillCount > 0
@@ -1422,13 +1483,13 @@ function buildNineGateReport(params: {
       : null;
 
   const spawnKillLt100Pct =
-    globalAcc.totalKills > 0 ? (globalAcc.killsLt100 / globalAcc.totalKills) * 100 : 0;
+    hardGuardAcc.totalKills > 0 ? (hardGuardAcc.killsLt100 / hardGuardAcc.totalKills) * 100 : 0;
   const spawnKillLt115Pct =
     globalAcc.totalKills > 0 ? (globalAcc.killsLt115 / globalAcc.totalKills) * 100 : 0;
 
   const triggerDisciplinePct =
-    globalAcc.triggerChecks > 0
-      ? (globalAcc.triggerDisciplined / globalAcc.triggerChecks) * 100
+    hardGuardAcc.triggerChecks > 0
+      ? (hardGuardAcc.triggerDisciplined / hardGuardAcc.triggerChecks) * 100
       : 100;
 
   const midfieldDamageSharePct =
@@ -1482,12 +1543,14 @@ function buildNineGateReport(params: {
     {
       id: 3,
       name: 'triggerDisciplineRate',
-      valueStr: `${triggerDisciplinePct.toFixed(2)}% (${globalAcc.triggerDisciplined}/${globalAcc.triggerChecks})`,
+      valueStr: `${triggerDisciplinePct.toFixed(2)}% (${hardGuardAcc.triggerDisciplined}/${hardGuardAcc.triggerChecks})`,
       targetStr: '=== 100%',
-      passed: globalAcc.triggerChecks > 0 && globalAcc.triggerDisciplined === globalAcc.triggerChecks,
+      passed:
+        hardGuardAcc.triggerChecks > 0 &&
+        hardGuardAcc.triggerDisciplined === hardGuardAcc.triggerChecks,
       details:
-        globalAcc.triggerViolations.length > 0
-          ? globalAcc.triggerViolations.join('; ')
+        hardGuardAcc.triggerViolations.length > 0
+          ? hardGuardAcc.triggerViolations.join('; ')
           : undefined,
     },
     {
@@ -1522,7 +1585,7 @@ function buildNineGateReport(params: {
       id: 8,
       name: 'archetypeDpsCv & T3-A/B',
       valueStr: `CV=${archBench.cvPct.toFixed(1)}% | max T3 gap=${t3Bench.maxGapPct.toFixed(1)}%`,
-      targetStr: 'CV <= 15% AND all 7 T3 pairs <= 20%',
+      targetStr: 'CV <= 15% AND all 7 T3 pairs <= 20% (pick >= 80%)',
       passed: archBench.cvPct <= 15 && allT3Passed,
     },
     {
@@ -1621,6 +1684,7 @@ export function runQuickSim(outputJson = false): NineGateReport {
   ];
 
   const globalAcc = createAccumulator();
+  const allRunsAcc = createAccumulator();
   const blankAcc = createAccumulator();
   const earlyAcc = createAccumulator();
   const midMatchedAcc = createAccumulator();
@@ -1682,7 +1746,7 @@ export function runQuickSim(outputJson = false): NineGateReport {
   const rangedCov = runRangedCoverageBench();
   const branchBuild = runBranchBuildRateBench(4); // 4 cores x 4 = 16 quick samples
   const archBench = runArchetypeBenchmark(1, globalAcc);
-  const t3Bench = runT3PairBenchmark(1, globalAcc);
+  const t3Bench = runT3PairBenchmark(3, globalAcc);
 
   const report = buildNineGateReport({
     blankAcc,
@@ -1714,6 +1778,7 @@ export function runFullSim(outputJson = false): NineGateReport {
   const tiers: readonly PowerTier[] = ['blank', 'mid', 'endgame'];
 
   const globalAcc = createAccumulator();
+  const allRunsAcc = createAccumulator();
   const blankAcc = createAccumulator();
   const earlyAcc = createAccumulator();
   const midMatchedAcc = createAccumulator();
@@ -1766,17 +1831,27 @@ export function runFullSim(outputJson = false): NineGateReport {
         if (res.timedOut) {
           throw new Error(`Timeout in full sim: tier=${tier} stage=${st.id} arch=${arch}`);
         }
-        mergeTelemetry(globalAcc, res.telemetry);
+        // Always enforce hard guardrails (<100 spawn-kill & 100% trigger discipline) across ALL 589 runs
+        mergeTelemetry(allRunsAcc, res.telemetry);
+        // Merge progression-appropriate battles into globalAcc (matching quick sim cohort scope:
+        // exclude massively overgeared endgame vs S1-19 / mid vs S1-13 and blank instant-defeats on S5-20)
         if (tier === 'blank') {
           if (st.id >= 1 && st.id <= 4) {
             mergeTelemetry(blankAcc, res.telemetry);
+            mergeTelemetry(globalAcc, res.telemetry);
           }
         } else if (tier === 'mid') {
+          if (st.id >= 14 && st.id <= 20) {
+            mergeTelemetry(globalAcc, res.telemetry);
+          }
           if (st.id >= 15 && st.id <= 20) {
             mergeTelemetry(midMatchedAcc, res.telemetry);
           }
         } else {
           mergeTelemetry(endgameAcc, res.telemetry);
+          if (st.id === 20) {
+            mergeTelemetry(globalAcc, res.telemetry);
+          }
         }
 
         const s = res.summary;
@@ -1824,6 +1899,7 @@ export function runFullSim(outputJson = false): NineGateReport {
       if (res.timedOut) {
         throw new Error(`Timeout in full sim: tier=early stage=${stageId} arch=${arch}`);
       }
+      mergeTelemetry(allRunsAcc, res.telemetry);
       mergeTelemetry(globalAcc, res.telemetry);
       mergeTelemetry(earlyAcc, res.telemetry);
       if (res.summary.victory) wins += 1;
@@ -1862,7 +1938,12 @@ export function runFullSim(outputJson = false): NineGateReport {
           maxTicks: 60 * 900,
           stopAtEndlessWave: 45,
         });
-        mergeTelemetry(globalAcc, res.telemetry);
+        mergeTelemetry(allRunsAcc, res.telemetry);
+        // Endless 45w endurance runs are checked by allRunsAcc (<100 & 100% trigger discipline);
+        // progression-matched Endless 20w telemetry is already contributed by archBench into globalAcc
+        if (tier === 'blank') {
+          mergeTelemetry(globalAcc, res.telemetry);
+        }
         const s = res.summary;
         wSum += s.wavesCleared;
         if (s.wavesCleared > wMax) wMax = s.wavesCleared;
@@ -1884,8 +1965,11 @@ export function runFullSim(outputJson = false): NineGateReport {
   const firstShot = runStage1FirstShotBench(40);
   const rangedCov = runRangedCoverageBench();
   const branchBuild = runBranchBuildRateBench(15); // 4 cores x 15 = 60 runs
-  const archBench = runArchetypeBenchmark(3, globalAcc); // 5 x 3 x 3 = 45 runs
-  const t3Bench = runT3PairBenchmark(3, globalAcc); // 7 x 2 stages x 3 seeds x 2 branches = 84 runs
+  const benchAcc = createAccumulator();
+  const archBench = runArchetypeBenchmark(3, benchAcc); // 5 x 3 x 3 = 45 runs
+  const t3Bench = runT3PairBenchmark(3, benchAcc); // 7 x 2 stages x 3 seeds x 2 branches = 84 runs
+  mergeTelemetry(globalAcc, benchAcc);
+  mergeTelemetry(allRunsAcc, benchAcc);
 
   const report = buildNineGateReport({
     blankAcc,
@@ -1893,6 +1977,7 @@ export function runFullSim(outputJson = false): NineGateReport {
     midMatchedAcc,
     endgameAcc,
     globalAcc,
+    allRunsAcc,
     firstShot,
     branchBuild,
     archBench,

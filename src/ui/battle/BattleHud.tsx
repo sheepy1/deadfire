@@ -213,7 +213,7 @@ export function BattleHud({
         {showFocusOutOfRange && (
           <div className="df-focus-range-hint" data-testid="hud-focus-range-hint">
             <IconRadarZone size={11} color="#fbbf24" />
-            <span>目标尚在步枪射程外 · 走近后自动拦截</span>
+            <span>目标尚在步枪射程外 · 远程技能可先手锁定</span>
           </div>
         )}
       </div>

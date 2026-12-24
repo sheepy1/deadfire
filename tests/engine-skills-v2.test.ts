@@ -164,7 +164,16 @@ describe('v0.3.1 Active Skill State Machines, T3 Branches, Rank Scaling & Parent
         pickPreferred(
           boomEngine,
           ['ice_branch_boomerang', 'ice_pierce', 'ice_extra'],
-          ['ice_branch_beacon', 'thermobaric', 'emp_strike', 'beam_ray', 'cyclone', 'armored_car', 'drone_strike'],
+          [
+            'ice_branch_beacon',
+            'ice_freeze_dur',
+            'thermobaric',
+            'emp_strike',
+            'beam_ray',
+            'cyclone',
+            'armored_car',
+            'drone_strike',
+          ],
         );
         continue;
       }
@@ -372,7 +381,16 @@ describe('v0.3.1 Active Skill State Machines, T3 Branches, Rank Scaling & Parent
         pickPreferred(
           sweepEngine,
           ['beam_branch_sweep', 'beam_width'],
-          ['beam_branch_focus'],
+          [
+            'beam_branch_focus',
+            'beam_dur',
+            'thermobaric',
+            'dry_ice',
+            'emp_strike',
+            'cyclone',
+            'armored_car',
+            'drone_strike',
+          ],
         );
         continue;
       }
@@ -720,28 +738,28 @@ describe('v0.3.1 Active Skill State Machines, T3 Branches, Rank Scaling & Parent
     internal.pendingSpawns.length = 0;
     internal.enemies.length = 2;
 
-    // Target A at (100, 340) has higher HP so highest_hp beam (triggerY=330) locks onto it first
+    // Target A at (100, 300) has higher HP so highest_hp beam (triggerY=230) locks onto it first
     const targetA = internal.enemies[0];
     targetA.x = 100;
-    targetA.y = 340;
+    targetA.y = 300;
     targetA.hp = 50000;
     targetA.maxHp = 50000;
     targetA.speed = 0;
 
-    // Target B at (440, 340) is ~39.15° away from Turret (270, 818)
+    // Target B at (440, 300) is ~36.34° away from Turret (270, 818)
     const targetB = internal.enemies[1];
     targetB.x = 440;
-    targetB.y = 340;
+    targetB.y = 300;
     targetB.hp = 30000;
     targetB.maxHp = 30000;
     targetB.speed = 0;
 
     internal.skillCooldowns.set('beam_ray', 0);
 
-    const angleA = Math.atan2(340 - 818, 100 - 270);
-    const angleB = Math.atan2(340 - 818, 440 - 270);
+    const angleA = Math.atan2(300 - 818, 100 - 270);
+    const angleB = Math.atan2(300 - 818, 440 - 270);
     const totalArcDeg = (Math.abs(angleB - angleA) * 180) / Math.PI;
-    expect(totalArcDeg).toBeCloseTo(39.15, 1);
+    expect(totalArcDeg).toBeCloseTo(36.34, 1);
 
     // Advance until beam enters tracking phase (0.08s acquiring -> tracking) locked onto Target A
     let lockedOnA = false;

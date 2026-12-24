@@ -486,6 +486,7 @@ describe('M7-B battleMeta, skill tree UI, icons, and ArmoryTab', () => {
     expect(html).toContain('data-testid="hud-boss-shield"');
     expect(html).toContain('极寒巨像');
     expect(html).toContain('data-testid="hud-focus-range-hint"');
+    expect(html).toContain('目标尚在步枪射程外 · 远程技能可先手锁定');
     expect(html).toContain('df-picked-chip rarity-amber');
     expect(html).toContain('钢铁推土墙');
     expect(html).toContain('精密长管');

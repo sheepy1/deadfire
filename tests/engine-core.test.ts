@@ -685,7 +685,7 @@ describe('Deterministic 60Hz BattleEngine core rules', () => {
       stageId: 20,
       seed: 2000,
       stats: makeStats({
-        atk: 1450,
+        atk: 950,
         maxWallHp: 18000,
         gunStartVolley: 1,
         gunStartMaxHits: 2,

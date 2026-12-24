@@ -188,6 +188,28 @@ describe('M6-A static data integrity & v0.3.1 contract validation', () => {
       }
     }
 
+    // Stratified Z2 depth ladder: all 6 non-car active skills sit strictly in [SNIPER_ZONE_TOP_Y, GUN_BASE_TRIGGER_Y)
+    const nonCarSkills = ACTIVE_SKILLS.filter((s) => s.id !== 'armored_car');
+    expect(nonCarSkills).toHaveLength(6);
+    for (const s of nonCarSkills) {
+      expect(s.baseTriggerY).toBeGreaterThanOrEqual(COMBAT_ZONES.SNIPER_ZONE_TOP_Y);
+      expect(s.baseTriggerY).toBeLessThan(COMBAT_ZONES.GUN_BASE_TRIGGER_Y);
+    }
+    const skillDepthLadder = [
+      ACTIVE_SKILL_MAP.emp_strike.baseTriggerY,
+      ACTIVE_SKILL_MAP.drone_strike.baseTriggerY,
+      ACTIVE_SKILL_MAP.thermobaric.baseTriggerY,
+      ACTIVE_SKILL_MAP.cyclone.baseTriggerY,
+      ACTIVE_SKILL_MAP.beam_ray.baseTriggerY,
+      ACTIVE_SKILL_MAP.dry_ice.baseTriggerY,
+      COMBAT_ZONES.GUN_BASE_TRIGGER_Y,
+      COMBAT_ZONES.CAR_BOSS_TRIGGER_Y,
+      COMBAT_ZONES.CAR_BASE_TRIGGER_Y,
+    ];
+    for (let i = 1; i < skillDepthLadder.length; i++) {
+      expect(skillDepthLadder[i]).toBeGreaterThan(skillDepthLadder[i - 1]);
+    }
+
     // Reserved v0.4 skills
     expect(RESERVED_V04_SKILLS.map((s) => s.id)).toEqual([
       'fuel_bomb',

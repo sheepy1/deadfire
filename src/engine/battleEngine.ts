@@ -1774,7 +1774,7 @@ class DeterministicBattleEngine implements BattleEngine {
         ? 0.35 * sel.target.vy * flightDuration
         : 0;
     const targetX = clamp(sel.x + offsetSign * 38, 45, 495);
-    const targetY = clamp(sel.y + leadY, 200, 740);
+    const targetY = clamp(sel.y + leadY, 125, 740);
 
     const mult = ACTIVE_SKILL_MAP.thermobaric.baseMult * this.getSkillRankMult('thermobaric');
     const explodeRadius = 75 * (1 + 0.3 * this.stacks('thermo_radius'));
@@ -1973,7 +1973,7 @@ class DeterministicBattleEngine implements BattleEngine {
           kind: 'arc_orb',
           element: 'electric',
           x: clamp(strikeX, 30, BASE_STATS.ARENA_WIDTH - 30),
-          y: clamp(strikeY, COMBAT_ZONES.SNIPER_ZONE_TOP_Y, 730),
+          y: clamp(strikeY, 115, 730),
           vx: Math.cos(angle) * ARC_ORB_SPEED_PX_S,
           vy: Math.sin(angle) * ARC_ORB_SPEED_PX_S,
           radius: 18,
@@ -2016,13 +2016,13 @@ class DeterministicBattleEngine implements BattleEngine {
       });
 
       let gx1 = strikeX;
-      let gy1 = clamp(strikeY, COMBAT_ZONES.SNIPER_ZONE_TOP_Y, 730);
+      let gy1 = clamp(strikeY, 115, 730);
       let gx2: number;
       let gy2: number;
       if (anchor2) {
         const a2: EnemyInternal = anchor2;
         gx2 = a2.x;
-        gy2 = clamp(a2.y, COMBAT_ZONES.SNIPER_ZONE_TOP_Y, 730);
+        gy2 = clamp(a2.y, 115, 730);
       } else {
         gx1 = clamp(strikeX - 75, 25, BASE_STATS.ARENA_WIDTH - 25);
         gx2 = clamp(strikeX + 75, 25, BASE_STATS.ARENA_WIDTH - 25);
@@ -2066,7 +2066,7 @@ class DeterministicBattleEngine implements BattleEngine {
           kind: 'ball_lightning',
           element: 'electric',
           x: clamp(strikeX, 24, BASE_STATS.ARENA_WIDTH - 24),
-          y: clamp(strikeY, COMBAT_ZONES.SNIPER_ZONE_TOP_Y, BASE_STATS.WALL_Y - 24),
+          y: clamp(strikeY, 115, BASE_STATS.WALL_Y - 24),
           vx: Math.cos(a) * 180,
           vy: Math.sin(a) * 180,
           radius: 36,
@@ -2338,7 +2338,7 @@ class DeterministicBattleEngine implements BattleEngine {
       const sel = this.selectForSkill('cyclone');
       if (!sel) return false;
       const effectiveTriggerY = this.getSkillEffectiveTriggerY('cyclone');
-      const minSpawnY = Math.max(220, effectiveTriggerY + 15);
+      const minSpawnY = Math.max(150, effectiveTriggerY + 15);
 
       const count = 1 + this.stacks('cyclone_extra');
       const hasVortexBranch = this.stacks('cyclone_branch_vortex') > 0;
@@ -2580,7 +2580,7 @@ class DeterministicBattleEngine implements BattleEngine {
         const startX = clamp(BASE_STATS.TURRET_X + sideOffset, 60, BASE_STATS.ARENA_WIDTH - 60);
         const startY = 780;
         const orbitCenterX = clamp(sel.x, 60, 480);
-        const orbitCenterY = clamp(sel.y, 200, 560);
+        const orbitCenterY = clamp(sel.y, 160, 560);
         const orbitAngle = (i * Math.PI * 2) / Math.max(1, droneCount);
 
         this.hazards.push({
@@ -2837,7 +2837,7 @@ class DeterministicBattleEngine implements BattleEngine {
           const a = baseA + (k * Math.PI * 2) / 3;
           const dist = 75 + this.randFloat() * 30;
           const tx = clamp(detX + Math.cos(a) * dist, 45, 495);
-          const ty = clamp(detY + Math.sin(a) * dist, 195, 740);
+          const ty = clamp(detY + Math.sin(a) * dist, 125, 740);
           const tFlight = 0.34;
           newProjectiles.push({
             id: this.nextEntityId++,
@@ -2915,7 +2915,7 @@ class DeterministicBattleEngine implements BattleEngine {
 
   private spawnFrostBeacon(x: number, y: number): void {
     const bx = clamp(x, 45, 495);
-    const by = clamp(y, 200, 720);
+    const by = clamp(y, 125, 720);
     this.hazards.push({
       id: this.nextEntityId++,
       kind: 'frost_beacon',
@@ -3568,15 +3568,11 @@ class DeterministicBattleEngine implements BattleEngine {
   }
 
   private findNearestLegalBeamTarget(excludeId?: number): EnemyInternal | null {
-    const minBeamY = Math.max(
-      COMBAT_ZONES.SNIPER_ZONE_TOP_Y,
-      this.getSkillEffectiveTriggerY('beam_ray') - 60,
-    );
     let best: EnemyInternal | null = null;
     let bestDistSq = Infinity;
     for (let i = 0; i < this.enemies.length; i++) {
       const e = this.enemies[i];
-      if (e.dead || e.y < minBeamY) continue;
+      if (e.dead || e.y < COMBAT_ZONES.GLOBAL_MIN_TRIGGER_Y) continue;
       if (excludeId !== undefined && e.id === excludeId) continue;
       const dx = e.x - BASE_STATS.TURRET_X;
       const dy = e.y - BASE_STATS.TURRET_Y;
@@ -3625,7 +3621,7 @@ class DeterministicBattleEngine implements BattleEngine {
     let bestScore = -1;
 
     const evaluateCandidate = (e: EnemyInternal) => {
-      if (e.dead || e.y < 220 || e.y > 660) return;
+      if (e.dead || e.y < 150 || e.y > 660) return;
       let count = 0;
       this.grid.queryCircle(e.x, e.y, 90, (idx2) => {
         const other = this.enemies[idx2];
@@ -3660,7 +3656,7 @@ class DeterministicBattleEngine implements BattleEngine {
     }
 
     h.targetX = clamp(bestX, 58, 482);
-    h.targetY = clamp(bestY, 220, 660);
+    h.targetY = clamp(bestY, 150, 660);
   }
 
   private fireCarGunnerShots(h: HazardInternal): void {
@@ -3769,13 +3765,13 @@ class DeterministicBattleEngine implements BattleEngine {
             h.vy = (dy / dist) * ARC_ORB_SPEED_PX_S;
           }
         } else {
-          // Seek nearest enemy in 220px (y in [155, 730]) excluding lastHitEnemyId
+          // Seek nearest enemy in 220px (y in [115, 730]) excluding lastHitEnemyId
           let nextTarget: EnemyInternal | null = null;
           let bestD2 = ARC_ORB_SEARCH_RADIUS * ARC_ORB_SEARCH_RADIUS;
           this.grid.queryCircle(h.x, h.y, ARC_ORB_SEARCH_RADIUS, (idx) => {
             const e = this.enemies[idx];
             if (!e || e.dead || e.id === h.lastHitEnemyId) return;
-            if (e.y < COMBAT_ZONES.SNIPER_ZONE_TOP_Y || e.y > 730) return;
+            if (e.y < 115 || e.y > 730) return;
             const dx = e.x - h.x;
             const dy = e.y - h.y;
             const d2 = dx * dx + dy * dy;
@@ -3820,23 +3816,19 @@ class DeterministicBattleEngine implements BattleEngine {
           } else {
             // Single-target Boss bounce degradation: bounce 90px tangentially off lastHitEnemy
             const solo = this.findEnemyById(h.lastHitEnemyId ?? null);
-            if (solo && solo.y >= COMBAT_ZONES.SNIPER_ZONE_TOP_Y && solo.y <= 730) {
+            if (solo && solo.y >= 115 && solo.y <= 730) {
               const tangAngle = Math.atan2(h.vy, h.vx) + Math.PI * 0.55;
               h.waypointX = clamp(solo.x + Math.cos(tangAngle) * 90, 35, BASE_STATS.ARENA_WIDTH - 35);
-              h.waypointY = clamp(
-                solo.y + Math.sin(tangAngle) * 90,
-                COMBAT_ZONES.SNIPER_ZONE_TOP_Y,
-                730,
-              );
+              h.waypointY = clamp(solo.y + Math.sin(tangAngle) * 90, 115, 730);
               h.hasWaypoint = true;
             }
           }
         }
 
         h.x = clamp(h.x + h.vx * DT, 24, BASE_STATS.ARENA_WIDTH - 24);
-        h.y = clamp(h.y + h.vy * DT, COMBAT_ZONES.SNIPER_ZONE_TOP_Y, 730);
+        h.y = clamp(h.y + h.vy * DT, 115, 730);
         if (h.x <= 24 || h.x >= BASE_STATS.ARENA_WIDTH - 24) h.vx = -h.vx;
-        if (h.y <= COMBAT_ZONES.SNIPER_ZONE_TOP_Y || h.y >= 730) h.vy = -h.vy;
+        if (h.y <= 115 || h.y >= 730) h.vy = -h.vy;
         h.angle = Math.atan2(h.vy, h.vx);
 
         // Path burn every 0.25s (38px, 0.28 * rankMult)
@@ -4281,7 +4273,7 @@ class DeterministicBattleEngine implements BattleEngine {
         h.vx += (desiredVx - h.vx) * inertiaAlpha;
         h.vy += (desiredVy - h.vy) * inertiaAlpha;
         h.x = clamp(h.x + h.vx * DT, 58, 482);
-        h.y = clamp(h.y + h.vy * DT, 220, 660);
+        h.y = clamp(h.y + h.vy * DT, 150, 660);
 
         // OrbitalVortex zero-NaN equilibrium-ring pull via SpatialGrid (01 §4.3)
         const orbitR = clamp(h.radius * 0.28, 20, 42);
@@ -4713,9 +4705,9 @@ class DeterministicBattleEngine implements BattleEngine {
           h.vx = -h.vx;
           h.x = clamp(h.x, 24, BASE_STATS.ARENA_WIDTH - 24);
         }
-        if (h.y < COMBAT_ZONES.SNIPER_ZONE_TOP_Y || h.y > BASE_STATS.WALL_Y - 24) {
+        if (h.y < 115 || h.y > BASE_STATS.WALL_Y - 24) {
           h.vy = -h.vy;
-          h.y = clamp(h.y, COMBAT_ZONES.SNIPER_ZONE_TOP_Y, BASE_STATS.WALL_Y - 24);
+          h.y = clamp(h.y, 115, BASE_STATS.WALL_Y - 24);
         }
         h.tickTimer -= DT;
         if (h.tickTimer <= 0) {
@@ -4825,7 +4817,7 @@ class DeterministicBattleEngine implements BattleEngine {
         });
         if (sel) {
           h.orbitCenterX = clamp(sel.x, 60, 480);
-          h.orbitCenterY = clamp(sel.y, 200, 560);
+          h.orbitCenterY = clamp(sel.y, 160, 560);
         }
 
         const ocx = h.orbitCenterX ?? BASE_STATS.TURRET_X;
@@ -4838,7 +4830,7 @@ class DeterministicBattleEngine implements BattleEngine {
           40,
           BASE_STATS.ARENA_WIDTH - 40,
         );
-        const desiredY = clamp(ocy + Math.sin(nextOrbitAngle) * DRONE_ORBIT_RADIUS, 175, 600);
+        const desiredY = clamp(ocy + Math.sin(nextOrbitAngle) * DRONE_ORBIT_RADIUS, 130, 600);
         const dx = desiredX - h.x;
         const dy = desiredY - h.y;
         const dist = Math.hypot(dx, dy);

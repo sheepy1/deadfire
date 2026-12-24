@@ -4241,14 +4241,19 @@ export class BattleScene {
     y2: number,
     element: 'electric' | 'energy',
   ): void {
-    let slot: ActiveArc | undefined;
+    let slot = this.arcPool[0]!;
+    let minLife = Number.POSITIVE_INFINITY;
     for (let i = 0; i < this.arcPool.length; i++) {
-      if (this.arcPool[i]!.lifeMs <= 0) {
-        slot = this.arcPool[i];
+      const cand = this.arcPool[i]!;
+      if (cand.lifeMs <= 0) {
+        slot = cand;
         break;
       }
+      if (cand.lifeMs < minLife) {
+        minLife = cand.lifeMs;
+        slot = cand;
+      }
     }
-    if (!slot) slot = this.arcPool[0]!;
 
     const dx = x2 - x1;
     const dy = y2 - y1;
