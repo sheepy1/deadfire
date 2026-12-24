@@ -1,5 +1,6 @@
 import {
   ACHIEVEMENTS,
+  ACTIVE_SKILL_MAP,
   BOARD_IDS,
   CORES,
   GUN_SKINS,
@@ -13,11 +14,12 @@ import {
 } from '../../data';
 import type { PlayerProfile } from '../../meta';
 import type { MetaCommand, MetaDispatchResult } from '../../platform/metaGateway';
-import { portraitUrl } from '../../scene/atlasManifest';
+import { portraitUrl, skillIconUrl } from '../../scene/atlasManifest';
 import { formatNumber, type UiSoundKind } from './format';
 import {
   IconCheck,
   IconDrone,
+  IconElement,
   IconGold,
   IconLock,
   IconMedal,
@@ -180,13 +182,15 @@ export function ArmoryTab({
             <IconDrone size={16} color="#38bdf8" />
             <span>核心伴飞宠物（{profile.unlockedCores.length}/4）</span>
           </h3>
-          <span className="df-pill df-pill--unlock">伴飞宠物 · 开局自带技能</span>
+          <span className="df-pill df-pill--unlock">伴飞宠物 · 开局技能与流派亲和</span>
         </div>
 
         <div className="df-armory-grid">
           {CORES.map((core) => {
             const unlocked = profile.unlockedCores.includes(core.id);
             const equipped = profile.equippedCoreId === core.id;
+            const affinitySkill = ACTIVE_SKILL_MAP[core.startingSkillId];
+            const affinityIconSrc = skillIconUrl(core.startingSkillId);
             return (
               <div
                 key={core.id}
@@ -196,6 +200,7 @@ export function ArmoryTab({
                     ? { borderColor: `${core.accentColor}99` }
                     : undefined
                 }
+                data-testid={`armory-core-${core.id}`}
               >
                 <div
                   className="df-portrait-stage df-portrait-stage--pet"
@@ -226,7 +231,47 @@ export function ArmoryTab({
                   <div style={{ fontSize: 12.5, fontWeight: 900, color: core.accentColor }}>
                     {core.name}
                   </div>
-                  <div className="df-muted" style={{ marginTop: 2, lineHeight: 1.35 }}>
+                  {affinitySkill && (
+                    <div
+                      style={{
+                        marginTop: 4,
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 4,
+                        padding: '1.5px 6px 1.5px 3px',
+                        borderRadius: 999,
+                        background: `${core.accentColor}1c`,
+                        border: `1px solid ${core.accentColor}66`,
+                        color: '#f8fafc',
+                        fontSize: 10,
+                        fontWeight: 800,
+                        lineHeight: 1.25,
+                      }}
+                      data-testid={`armory-core-skill-${core.id}`}
+                    >
+                      <img
+                        src={affinityIconSrc}
+                        alt=""
+                        style={{
+                          width: 14,
+                          height: 14,
+                          borderRadius: 999,
+                          objectFit: 'cover',
+                          flexShrink: 0,
+                        }}
+                        onError={(e) => {
+                          e.currentTarget.style.display = 'none';
+                        }}
+                      />
+                      <IconElement
+                        element={affinitySkill.element}
+                        size={10}
+                        color={core.accentColor}
+                      />
+                      <span>亲和 · {affinitySkill.name}</span>
+                    </div>
+                  )}
+                  <div className="df-muted" style={{ marginTop: 4, lineHeight: 1.38 }}>
                     {core.description}
                   </div>
                 </div>

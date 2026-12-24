@@ -14,6 +14,7 @@ import {
   IconElement,
   IconPause,
   IconPlay,
+  IconRadarZone,
   IconShield,
   IconSkull,
   IconSoundOff,
@@ -90,8 +91,11 @@ export function BattleHud({
 
   const boss = snapshot.bossActive;
   const bossHpPct = boss && boss.maxHp > 0 ? clampPct(boss.hp / boss.maxHp) : 0;
+  const bossHasShield = Boolean(boss && boss.shieldHp > 0 && boss.maxShieldHp > 0);
   const bossShieldPct =
     boss && boss.maxShieldHp > 0 ? clampPct(boss.shieldHp / boss.maxShieldHp) : 0;
+  const showFocusOutOfRange =
+    snapshot.focusOutOfGunRange === true && snapshot.focusRemainingSec > 0;
 
   return (
     <div className="df-battle-overlay" data-testid="battle-hud">
@@ -166,38 +170,50 @@ export function BattleHud({
           )}
         </div>
 
-        {/* Boss HP & Frost Shield Bar */}
+        {/* Compact Single-Line Boss HP Bar (Anti-Occlusion: name & HP embedded, shield glow on frame) */}
         {boss && (
-          <div className="df-boss-bar-wrap" data-testid="hud-boss-bar">
-            <div className="df-boss-bar-head">
-              <span className="df-boss-name">
-                <span className="df-boss-tag">
-                  <IconSkull size={10} color="#ffffff" />
-                  <span>BOSS</span>
-                </span>
-                <span>{boss.name}</span>
-              </span>
-              <span className="df-boss-hp-text">
-                {formatCompact(boss.hp)} / {formatCompact(boss.maxHp)}
-              </span>
-            </div>
+          <div
+            className={`df-boss-bar-wrap ${bossHasShield ? 'has-shield' : ''}`}
+            data-testid="hud-boss-bar"
+          >
             <div className="df-boss-hp-track">
               <div className="df-boss-hp-fill" style={{ width: `${bossHpPct}%` }} />
-            </div>
-            {boss.shieldHp > 0 && boss.maxShieldHp > 0 && (
-              <div className="df-boss-shield-row" data-testid="hud-boss-shield">
-                <span className="df-boss-shield-label">
-                  <IconElement element="ice" size={11} color="#7dd3fc" />
-                  <span>寒霜护盾 {formatCompact(boss.shieldHp)}</span>
+              {bossHasShield && (
+                <div
+                  className="df-boss-shield-rim"
+                  style={{ width: `${bossShieldPct}%` }}
+                  data-testid="hud-boss-shield"
+                  aria-label={`寒霜护盾 ${formatCompact(boss.shieldHp)}`}
+                />
+              )}
+              <div className="df-boss-bar-overlay">
+                <span className="df-boss-name">
+                  <span className="df-boss-tag">
+                    <IconSkull size={9} color="#ffffff" />
+                    <span>BOSS</span>
+                  </span>
+                  <span className="df-boss-name-text">{boss.name}</span>
                 </span>
-                <div className="df-boss-shield-track">
-                  <div
-                    className="df-boss-shield-fill"
-                    style={{ width: `${bossShieldPct}%` }}
-                  />
-                </div>
+                <span className="df-boss-readout">
+                  {bossHasShield && (
+                    <span className="df-boss-shield-inline">
+                      <IconElement element="ice" size={10} color="#bae6fd" />
+                      <span>{formatCompact(boss.shieldHp)}</span>
+                    </span>
+                  )}
+                  <span className="df-boss-hp-text">
+                    {formatCompact(boss.hp)} / {formatCompact(boss.maxHp)}
+                  </span>
+                </span>
               </div>
-            )}
+            </div>
+          </div>
+        )}
+
+        {showFocusOutOfRange && (
+          <div className="df-focus-range-hint" data-testid="hud-focus-range-hint">
+            <IconRadarZone size={11} color="#fbbf24" />
+            <span>目标尚在步枪射程外 · 走近后自动拦截</span>
           </div>
         )}
       </div>
@@ -311,6 +327,8 @@ export function BattleHud({
                 ? Math.max(0, Math.min(1, slot.cooldownRemaining / slot.cooldownTotal))
                 : 0;
             const onCd = slot.cooldownRemaining > 0.05;
+            const isStandby = !onCd && slot.standby === true;
+            const slotState = onCd ? 'cooling' : isStandby ? 'standby' : 'ready';
             const iconSrc = skillIconUrl(skillId);
             const showArt = !failedSrcs[iconSrc];
             const slotStyle = {
@@ -325,8 +343,15 @@ export function BattleHud({
             return (
               <div
                 key={slot.skillId}
-                className={`df-skill-slot ${!onCd ? 'is-ready' : 'is-cooling'} ${showArt ? 'has-art' : ''}`}
+                className={`df-skill-slot is-${slotState} ${showArt ? 'has-art' : ''}`}
                 style={slotStyle}
+                data-testid={`hud-skill-slot-${slot.skillId}`}
+                data-state={slotState}
+                title={
+                  isStandby
+                    ? `${def?.name ?? slot.skillId} · 警戒待命，等待敌人进入警戒线`
+                    : (def?.name ?? slot.skillId)
+                }
               >
                 <div className="df-skill-slot-art-wrap">
                   {showArt ? (
@@ -344,6 +369,15 @@ export function BattleHud({
                 </div>
                 <span className="df-skill-slot-bevel" aria-hidden="true" />
                 <span className="df-skill-slot-rank">{slot.rank}阶</span>
+                {isStandby && (
+                  <span
+                    className="df-skill-slot-standby-badge"
+                    data-testid={`hud-skill-standby-${slot.skillId}`}
+                  >
+                    <span className="df-standby-dot" aria-hidden="true" />
+                    <span>警戒待命</span>
+                  </span>
+                )}
                 <span className="df-skill-slot-name">{def?.name ?? slot.skillId}</span>
                 {onCd && (
                   <>

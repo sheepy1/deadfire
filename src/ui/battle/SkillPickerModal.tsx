@@ -11,13 +11,24 @@ import {
 import type { SkillOffer } from '../../engine/types';
 import { skillIconUrl, type SkillIconId } from '../../scene/atlasManifest';
 import {
+  IconBranchFork,
   IconCardGlyph,
   IconChevronUp,
   IconElement,
   IconRefresh,
   IconSparkle,
+  IconWarning,
 } from '../lobby/TacticalIcons';
-import { ELEMENT_VISUALS, RARITY_LABELS } from './battleMeta';
+import {
+  ELEMENT_VISUALS,
+  RARITY_LABELS,
+  getExclusiveWithLabel,
+  getTierBadgeLabel,
+  getUnlocksBranchLabel,
+  isSynergyOffer,
+  isUltimateBranchOffer,
+  resolveOfferTier,
+} from './battleMeta';
 import './battle.css';
 
 export interface SkillPickerModalProps {
@@ -153,14 +164,25 @@ export function SkillPickerModal({
 
         <div className="df-picker-cards">
           {offers.map((offer, idx) => {
-            const isSynergy = offer.kind === 'synergy' || offer.rarity === 'gold';
+            const isSynergy = isSynergyOffer(offer);
+            const tier = resolveOfferTier(offer);
+            const isT3Branch = isUltimateBranchOffer(offer);
+            const unlocksBranchLabel =
+              tier === 2 ? getUnlocksBranchLabel(offer.cardId, offer.unlocksBranchLabel) : undefined;
+            const exclusiveWithLabel = isT3Branch
+              ? getExclusiveWithLabel(offer.cardId, offer.exclusiveWithLabel)
+              : undefined;
+            const parentSkillId =
+              offer.parentSkillId ?? SKILL_UPGRADE_MAP[offer.cardId as SkillUpgradeId]?.skillId;
+            const parentSkill = parentSkillId ? ACTIVE_SKILL_MAP[parentSkillId] : undefined;
             const elemVis = offer.element ? ELEMENT_VISUALS[offer.element] : null;
             const skillIconId = resolveOfferSkillIcon(offer);
             const iconSrc = skillIconId ? skillIconUrl(skillIconId) : null;
             const showArt = Boolean(iconSrc && !failedSrcs[iconSrc]);
             const customGlyph = !isSynergy ? IconCardGlyph({ cardId: offer.cardId, size: 26 }) : null;
-            const accentColor =
-              offer.kind === 'gun_upgrade'
+            const accentColor = isT3Branch
+              ? '#f97316'
+              : offer.kind === 'gun_upgrade'
                 ? offer.rarity === 'purple'
                   ? '#c084fc'
                   : '#38bdf8'
@@ -171,15 +193,51 @@ export function SkillPickerModal({
               offer.maxStacks === null
                 ? `${offer.currentStacks} / ∞`
                 : `${offer.currentStacks}/${offer.maxStacks}`;
+            const primaryBadgeLabel = isSynergy
+              ? '协同进化'
+              : tier
+                ? getTierBadgeLabel(tier, Boolean(unlocksBranchLabel))
+                : KIND_LABELS[offer.kind] ?? RARITY_LABELS[offer.rarity];
+            const primaryBadgeStyle = isSynergy
+              ? {
+                  background: 'rgba(250, 204, 21, 0.22)',
+                  borderColor: 'rgba(250, 204, 21, 0.72)',
+                  color: '#fef08a',
+                }
+              : isT3Branch
+                ? {
+                    background: 'rgba(249, 115, 22, 0.22)',
+                    borderColor: 'rgba(251, 146, 60, 0.78)',
+                    color: '#fed7aa',
+                  }
+                : tier === 1
+                  ? {
+                      background: 'rgba(56, 189, 248, 0.2)',
+                      borderColor: 'rgba(56, 189, 248, 0.6)',
+                      color: '#bae6fd',
+                    }
+                  : tier === 2 && unlocksBranchLabel
+                    ? {
+                        background: 'rgba(192, 132, 252, 0.18)',
+                        borderColor: 'rgba(192, 132, 252, 0.56)',
+                        color: '#e9d5ff',
+                      }
+                    : {
+                        background: 'rgba(51, 65, 85, 0.65)',
+                        borderColor: 'rgba(100, 116, 139, 0.45)',
+                        color: '#e2e8f0',
+                      };
 
             return (
               <button
                 key={offer.cardId}
                 type="button"
-                className={`df-offer-card rarity-${offer.rarity}`}
+                className={`df-offer-card rarity-${offer.rarity} ${isSynergy ? 'is-synergy' : ''} ${isT3Branch ? 'is-t3-branch' : ''}`}
                 style={{ animationDelay: `${idx * 55}ms` }}
                 onClick={() => onPick(offer.cardId)}
                 data-testid={`offer-card-${offer.cardId}`}
+                data-card-kind={offer.kind}
+                data-card-tier={tier ?? ''}
               >
                 {/* Top Quality Metallic Trim Strip */}
                 <span className={`df-offer-trim rarity-${offer.rarity}`} aria-hidden="true" />
@@ -191,10 +249,17 @@ export function SkillPickerModal({
                   </span>
                 )}
 
+                {!isSynergy && isT3Branch && (
+                  <span className="df-branch-corner-ribbon">
+                    <IconBranchFork size={10} color="#fff7ed" />
+                    <span>终极分支</span>
+                  </span>
+                )}
+
                 <div className="df-offer-top">
                   <div className="df-offer-title-row">
                     <span
-                      className={`df-offer-icon rarity-${offer.rarity} ${isSynergy ? 'is-synergy' : ''} ${showArt ? 'has-art' : ''}`}
+                      className={`df-offer-icon rarity-${offer.rarity} ${isSynergy ? 'is-synergy' : ''} ${isT3Branch ? 'is-t3-branch' : ''} ${showArt ? 'has-art' : ''}`}
                     >
                       <span
                         className="df-offer-icon-inner"
@@ -203,7 +268,9 @@ export function SkillPickerModal({
                             ? {
                                 background: isSynergy
                                   ? 'radial-gradient(circle, rgba(250, 204, 21, 0.35), rgba(120, 53, 15, 0.72))'
-                                  : `radial-gradient(circle, ${accentColor}34, rgba(11, 17, 29, 0.96))`,
+                                  : isT3Branch
+                                    ? 'radial-gradient(circle, rgba(249, 115, 22, 0.36), rgba(67, 20, 7, 0.88))'
+                                    : `radial-gradient(circle, ${accentColor}34, rgba(11, 17, 29, 0.96))`,
                               }
                             : undefined
                         }
@@ -230,24 +297,18 @@ export function SkillPickerModal({
                           <IconSparkle size={11} color="#1c1002" />
                         </span>
                       )}
+                      {!isSynergy && isT3Branch && (
+                        <span className="df-offer-icon-branch" aria-hidden="true">
+                          <IconBranchFork size={11} color="#fff7ed" />
+                        </span>
+                      )}
                     </span>
 
                     <div className="df-offer-title-block">
                       <span className="df-offer-name">{offer.title}</span>
                       <div className="df-offer-meta-row">
-                        <span
-                          className="df-tag-pill"
-                          style={{
-                            background: isSynergy
-                              ? 'rgba(250, 204, 21, 0.22)'
-                              : 'rgba(51, 65, 85, 0.65)',
-                            borderColor: isSynergy
-                              ? 'rgba(250, 204, 21, 0.72)'
-                              : 'rgba(100, 116, 139, 0.45)',
-                            color: isSynergy ? '#fef08a' : '#e2e8f0',
-                          }}
-                        >
-                          {KIND_LABELS[offer.kind] ?? RARITY_LABELS[offer.rarity]}
+                        <span className="df-tag-pill" style={primaryBadgeStyle}>
+                          {primaryBadgeLabel}
                         </span>
 
                         {elemVis && offer.element && (
@@ -260,7 +321,11 @@ export function SkillPickerModal({
                             }}
                           >
                             <IconElement element={offer.element} size={10} color={elemVis.color} />
-                            <span>{elemVis.label}</span>
+                            <span>
+                              {offer.kind === 'skill_upgrade' && parentSkill
+                                ? parentSkill.name
+                                : elemVis.label}
+                            </span>
                           </span>
                         )}
 
@@ -272,7 +337,7 @@ export function SkillPickerModal({
 
                 <p className="df-offer-desc">{offer.description}</p>
 
-                {offer.prereqLabels && offer.prereqLabels.length > 0 && (
+                {isSynergy && offer.prereqLabels && offer.prereqLabels.length > 0 && (
                   <div className="df-offer-prereqs">
                     <span className="df-prereq-kicker">双前置激活链</span>
                     <div className="df-prereq-chain">
@@ -284,6 +349,26 @@ export function SkillPickerModal({
                       ))}
                       <span className="df-prereq-arrow">→ 进化</span>
                     </div>
+                  </div>
+                )}
+
+                {!isSynergy && tier === 2 && unlocksBranchLabel && (
+                  <div
+                    className="df-offer-unlocks-branch"
+                    data-testid={`offer-unlocks-${offer.cardId}`}
+                  >
+                    <IconBranchFork size={11} color="#fbbf24" />
+                    <span>可解锁分支：{unlocksBranchLabel}</span>
+                  </div>
+                )}
+
+                {!isSynergy && isT3Branch && exclusiveWithLabel && (
+                  <div
+                    className="df-offer-exclusive-warn"
+                    data-testid={`offer-exclusive-${offer.cardId}`}
+                  >
+                    <IconWarning size={12} color="#fb923c" />
+                    <span>抉择分支 · 选后本局不再出现「{exclusiveWithLabel}」</span>
                   </div>
                 )}
               </button>
