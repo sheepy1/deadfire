@@ -42,7 +42,8 @@ export function App() {
   const profileRef = useRef<PlayerProfile | null>(null);
   profileRef.current = profile;
   const reqSeqRef = useRef(0);
-  const matchHandleRef = useRef<RunMatchHandle | null>(null);
+  const activeRunKeyRef = useRef(0);
+  const matchHandleByRunRef = useRef(new Map<number, Promise<RunMatchHandle>>());
 
   useEffect(() => {
     let mounted = true;
@@ -55,7 +56,8 @@ export function App() {
       subjectRef.current = subject;
       if (previousSubject) {
         const migrated = await client.store.migrateAnonymous?.(previousSubject, subject);
-        if (migrated && mounted) {
+        if (migrated && mounted && subjectRef.current === subject) {
+          profileRef.current = migrated.profile;
           setProfile(migrated.profile);
           setNotice('已将匿名进度无损迁移到当前 Medeo 账号');
           void client.syncAchievements(migrated.profile.achievementsUnlocked);
@@ -63,7 +65,8 @@ export function App() {
         }
       }
       const loaded = await client.store.load(subject);
-      if (mounted) {
+      if (mounted && subjectRef.current === subject) {
+        profileRef.current = loaded.profile;
         setProfile(loaded.profile);
         if (loaded.profile.achievementsUnlocked.length > 0) {
           void client.syncAchievements(loaded.profile.achievementsUnlocked);
@@ -106,7 +109,10 @@ export function App() {
       offPause();
       offResume();
       offReplaced();
-      void matchHandleRef.current?.close();
+      for (const pendingHandle of matchHandleByRunRef.current.values()) {
+        void pendingHandle.then((h) => h.close());
+      }
+      matchHandleByRunRef.current.clear();
     };
   }, [client]);
 
@@ -154,24 +160,35 @@ export function App() {
       audio.playUi('click');
       audio.playBgm('battle');
 
-      const seed = ((Date.now() ^ Math.imul(++reqSeqRef.current, 0x9e3779b1)) >>> 0) || 1337;
+      const runKey = ++reqSeqRef.current;
+      activeRunKeyRef.current = runKey;
+      const seed = ((Date.now() ^ Math.imul(runKey, 0x9e3779b1)) >>> 0) || 1337;
       setActiveRun({
-        runKey: reqSeqRef.current,
+        runKey,
         mode,
         stageId,
         seed,
       });
 
       client.track('battle_start', { mode, stageId });
-      void client.beginRankedRun({ mode, stageId }).then((handle) => {
-        matchHandleRef.current = handle;
+      const handlePromise = client.beginRankedRun({ mode, stageId });
+      matchHandleByRunRef.current.set(runKey, handlePromise);
+      void handlePromise.then((handle) => {
+        if (activeRunKeyRef.current !== runKey && !matchHandleByRunRef.current.has(runKey)) {
+          void handle.close();
+        }
       });
     },
     [client],
   );
 
   const handleRunComplete = useCallback(
-    async (summary: RunSummary): Promise<BattleResultPresentation> => {
+    async (runKey: number, summary: RunSummary): Promise<BattleResultPresentation> => {
+      // Detach this run's match handle synchronously before any await so quick Next Stage / Retry
+      // can never collide with or prematurely close the new run's handle.
+      const handlePromise = matchHandleByRunRef.current.get(runKey) ?? null;
+      matchHandleByRunRef.current.delete(runKey);
+
       const before = profileRef.current;
       const prevStage = before?.stats.highestStageCleared ?? 0;
       const prevEndless = before?.stats.bestEndlessWave ?? 0;
@@ -190,7 +207,7 @@ export function App() {
       });
 
       // Submit T1 leaderboard scores only when strictly beating personal best and >= 1
-      const handle = matchHandleRef.current;
+      const handle = handlePromise ? await handlePromise : null;
       if (handle) {
         try {
           if (summary.mode === 'campaign' && summary.victory && summary.stageId > prevStage) {
@@ -213,9 +230,6 @@ export function App() {
           }
         } finally {
           await handle.close();
-          if (matchHandleRef.current === handle) {
-            matchHandleRef.current = null;
-          }
         }
       }
 
@@ -246,8 +260,14 @@ export function App() {
     audio.unlock();
     audio.playUi('click');
     audio.playBgm('lobby');
+    const prevRunKey = activeRunKeyRef.current;
+    activeRunKeyRef.current = 0;
+    const handlePromise = matchHandleByRunRef.current.get(prevRunKey);
+    matchHandleByRunRef.current.delete(prevRunKey);
+    if (handlePromise) {
+      void handlePromise.then((h) => h.close());
+    }
     setActiveRun(null);
-    void matchHandleRef.current?.close();
   }, []);
 
   const handleRetry = useCallback(() => {
@@ -318,7 +338,7 @@ export function App() {
             seed={activeRun.seed}
             stats={activeStats}
             externalPaused={externalPaused}
-            onRunComplete={handleRunComplete}
+            onRunComplete={(summary) => handleRunComplete(activeRun.runKey, summary)}
             onRetry={handleRetry}
             onNextStage={handleNextStage}
             onRetreat={handleRetreat}

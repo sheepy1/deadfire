@@ -159,6 +159,7 @@ export function BattleView({
         // Lightweight read-only telemetry for runtime FPS verification
         let fpsFrames = 0;
         let fpsWindowStart = lastTime;
+        let pausedRenderedOnce = false;
 
         const loop = (now: number) => {
           if (cancelled) return;
@@ -175,8 +176,10 @@ export function BattleView({
             pendingEventsRef.current.length > 0 ? pendingEventsRef.current.splice(0) : [];
 
           let snap = eng.getSnapshot();
+          const isPausedNow = effectivePausedRef.current;
 
-          if (!effectivePausedRef.current && snap.phase === 'running') {
+          if (!isPausedNow && snap.phase === 'running') {
+            pausedRenderedOnce = false;
             accumulatorMs += rawDt * speedRef.current;
             let steps = 0;
             while (accumulatorMs >= ENGINE_FIXED_DT_MS && steps < MAX_STEPS_PER_FRAME) {
@@ -201,8 +204,16 @@ export function BattleView({
             accumulatorMs = 0;
           }
 
+          // Skip redundant WebGL redraws while fully paused with no pending events
+          if (isPausedNow && frameEvents.length === 0 && pausedRenderedOnce) {
+            return;
+          }
+
           // Consume merged frame events once at end of render frame (2x-speed safe)
-          activeScene.render(snap, frameEvents, rawDt);
+          activeScene.render(snap, frameEvents, isPausedNow ? 0 : rawDt);
+          if (isPausedNow) {
+            pausedRenderedOnce = true;
+          }
           if (frameEvents.length > 0) {
             audio.consumeEvents(frameEvents);
             for (const ev of frameEvents) {

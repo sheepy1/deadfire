@@ -811,10 +811,8 @@ export class BattleScene {
     let frameIdx: number;
     if (this.observedMaxAnimPhase <= 1.001 && p <= 1.001) {
       frameIdx = Math.floor((((p % 1) + 1) % 1) * 4) % 4;
-    } else if (this.observedMaxAnimPhase <= 4.05) {
-      frameIdx = Math.floor(p) % 4;
     } else {
-      frameIdx = Math.floor(p * 4) % 4;
+      frameIdx = Math.floor(p) % 4;
     }
     vis.lastFrameIdx = frameIdx;
     vis.lastAnimPhase = enemy.animPhase;

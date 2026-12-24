@@ -1,4 +1,4 @@
-import { EQUIP_SLOTS, type EquipSlot, type GemRarity } from '../data';
+import { EQUIP_SLOTS, equipUnlockedSockets, type EquipSlot, type GemRarity } from '../data';
 import {
   DAILY_FREE_SWEEP_LIMIT,
   MAX_GEM_INVENTORY,
@@ -168,10 +168,21 @@ export function mergeProfiles(
       : older.stats.dailySweepsUsed;
 
   const gems = mergeGems(newer.gems, older.gems, equippedUids);
-  const validGemUids = new Set(gems.map((g) => g.uid));
+  const gemByUid = new Map(gems.map((g) => [g.uid, g]));
   for (const slot of EQUIP_SLOTS) {
-    equipment[slot].sockets = equipment[slot].sockets.map((uid) => (uid && validGemUids.has(uid) ? uid : null));
+    const unlockedCount = equipUnlockedSockets(equipment[slot].level);
+    const seenAffixes = new Set<string>();
+    equipment[slot].sockets = equipment[slot].sockets.map((uid, idx) => {
+      if (!uid || idx >= unlockedCount) return null;
+      const gem = gemByUid.get(uid);
+      if (!gem || gem.slot !== slot) return null;
+      if (seenAffixes.has(gem.affixId)) return null;
+      seenAffixes.add(gem.affixId);
+      return uid;
+    });
   }
+
+  const validGemUids = new Set(gemByUid.keys());
 
   const unlockedCores = Array.from(new Set([...newer.unlockedCores, ...older.unlockedCores]));
   const unlockedSkins = Array.from(new Set([...newer.unlockedSkins, ...older.unlockedSkins]));

@@ -36,7 +36,14 @@ export class MedeoPlatformClient {
   private activeMatch: Match | null = null;
   private activeMatchSubject: string | null = null;
   private activeMatchSubmitted = false;
+  private matchOpQueue: Promise<unknown> = Promise.resolve();
   private seatReplacedListeners = new Set<() => void>();
+
+  private enqueueMatchOp<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.matchOpQueue.then(fn, fn);
+    this.matchOpQueue = next.catch(() => {});
+    return next;
+  }
 
   constructor() {
     this.sdk = Medeo.init();
@@ -223,8 +230,9 @@ export class MedeoPlatformClient {
    * so end-of-run scores satisfy Menv T1 global leaderboard verification.
    */
   async beginRankedRun(meta: Record<string, unknown>): Promise<RunMatchHandle> {
-    let match = await this.acquireUnlistedMatch(meta);
+    let match = await this.enqueueMatchOp(() => this.acquireUnlistedMatch(meta));
     let replaced = false;
+    let closed = false;
 
     const offReplaced = this.onSeatReplaced(() => {
       replaced = true;
@@ -245,49 +253,57 @@ export class MedeoPlatformClient {
           return null;
         }
 
-        const currentSubject = this.currentViewer?.subject ?? null;
-        // If match was missing, expired while backgrounded, or viewer signed in mid-run, acquire a fresh short match.
-        if (!match || match.ended || this.activeMatchSubject !== currentSubject) {
-          match = await this.acquireUnlistedMatch({ ...meta, fallbackSubmit: true });
-        }
-        if (!match) return null;
-
-        try {
-          const res = await this.progressApi.boards.submit(boardId, rounded, {
-            matchKey: match.key,
-            meta: options?.meta,
-          });
-          this.activeMatchSubmitted = true;
-          return res;
-        } catch (err) {
-          if (err instanceof MedeoError && err.code === 'match_not_held') {
-            this.activeMatch = null;
-            match = await this.acquireUnlistedMatch({ ...meta, retrySubmit: true });
-            if (!match) return null;
-            try {
-              const retryRes = await this.progressApi.boards.submit(boardId, rounded, {
-                matchKey: match.key,
-                meta: options?.meta,
-              });
-              this.activeMatchSubmitted = true;
-              return retryRes;
-            } catch {
-              return null;
-            }
+        return await this.enqueueMatchOp(async () => {
+          const currentSubject = this.currentViewer?.subject ?? null;
+          // If match was missing, expired while backgrounded, or viewer signed in mid-run, acquire a fresh short match.
+          if (!match || match.ended || this.activeMatchSubject !== currentSubject) {
+            match = await this.acquireUnlistedMatch({ ...meta, fallbackSubmit: true });
           }
-          return null;
-        }
+          if (!match) return null;
+
+          try {
+            const res = await this.progressApi.boards.submit(boardId, rounded, {
+              matchKey: match.key,
+              meta: options?.meta,
+            });
+            this.activeMatchSubmitted = true;
+            return res;
+          } catch (err) {
+            if (err instanceof MedeoError && err.code === 'match_not_held') {
+              if (this.activeMatch === match) {
+                this.activeMatch = null;
+              }
+              match = await this.acquireUnlistedMatch({ ...meta, retrySubmit: true });
+              if (!match) return null;
+              try {
+                const retryRes = await this.progressApi.boards.submit(boardId, rounded, {
+                  matchKey: match.key,
+                  meta: options?.meta,
+                });
+                this.activeMatchSubmitted = true;
+                return retryRes;
+              } catch {
+                return null;
+              }
+            }
+            return null;
+          }
+        });
       },
       close: async () => {
+        if (closed) return;
+        closed = true;
         offReplaced();
-        // Only release the seat if this match actually submitted a score; otherwise keep it reusable for quick retries.
-        if (match && this.activeMatchSubmitted) {
-          await match.leave().catch(() => {});
-          if (this.activeMatch === match) {
-            this.activeMatch = null;
-            this.activeMatchSubmitted = false;
+        await this.enqueueMatchOp(async () => {
+          // Only release the seat if this match actually submitted a score; otherwise keep it reusable for quick retries.
+          if (match && this.activeMatch === match && this.activeMatchSubmitted) {
+            await match.leave().catch(() => {});
+            if (this.activeMatch === match) {
+              this.activeMatch = null;
+              this.activeMatchSubmitted = false;
+            }
           }
-        }
+        });
       },
     };
   }

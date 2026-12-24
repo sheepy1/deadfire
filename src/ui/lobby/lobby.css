@@ -1,8 +1,8 @@
 /* Deadfire Portrait 5-Tab Lobby Styles — isolated under df-lobby-* */
 
 .df-lobby-shell {
-  width: min(100vw, 430px);
-  height: min(100vh, 932px);
+  width: min(100%, 430px);
+  height: min(100%, 932px);
   background:
     radial-gradient(circle at 50% 0%, rgba(255, 107, 43, 0.12) 0%, transparent 42%),
     linear-gradient(180deg, #151c2a 0%, #0b1019 52%, #120e15 100%);
@@ -18,8 +18,8 @@
 
 @media (max-width: 500px) {
   .df-lobby-shell {
-    width: 100vw;
-    height: 100vh;
+    width: 100%;
+    height: 100%;
     border-radius: 0;
     border: none;
   }
@@ -28,7 +28,7 @@
 /* Sticky Top Header */
 .df-lobby-header {
   flex: 0 0 auto;
-  padding: 10px 12px 8px;
+  padding: max(10px, env(safe-area-inset-top, 0px)) 12px 8px;
   background: linear-gradient(180deg, rgba(16, 23, 37, 0.98) 0%, rgba(12, 17, 27, 0.94) 100%);
   border-bottom: 1px solid #243047;
   display: flex;

@@ -186,10 +186,10 @@ export function resolveDamageSource(sourceKey: string): DamageSourceInfo {
   if (sourceKey === 'burn') {
     return { key: sourceKey, label: '烈焰点燃', color: '#ff6b2b', glyph: '🔥' };
   }
-  if (sourceKey === 'ice_shatter') {
+  if (sourceKey === 'ice_shatter' || sourceKey === 'dry_ice_shatter') {
     return { key: sourceKey, label: '极寒冰碎', color: '#38bdf8', glyph: '❄' };
   }
-  if (sourceKey === 'shock_arc') {
+  if (sourceKey === 'shock_arc' || sourceKey === 'shock_crit_arc') {
     return { key: sourceKey, label: '感电弹射', color: '#a855f7', glyph: '⚡' };
   }
   if (sourceKey === 'elemental_chaos' || sourceKey === 'syn_elemental_chaos') {
@@ -206,6 +206,11 @@ export function resolveDamageSource(sourceKey: string): DamageSourceInfo {
   if (syn) {
     const vis = ELEMENT_VISUALS[syn.element];
     return { key: sourceKey, label: syn.name, color: '#facc15', glyph: vis.glyph };
+  }
+
+  const gunUp = GUN_UPGRADE_MAP[sourceKey as GunUpgradeId];
+  if (gunUp) {
+    return { key: sourceKey, label: gunUp.name, color: '#e2e8f0', glyph: '⌖' };
   }
 
   return { key: sourceKey, label: sourceKey, color: '#94a3b8', glyph: '◈' };

@@ -39,8 +39,8 @@ body,
 }
 
 .portrait-shell {
-  width: min(100vw, 430px);
-  height: min(100vh, 932px);
+  width: min(100%, 430px);
+  height: min(100%, 932px);
   background: linear-gradient(180deg, #161d2b 0%, #0d121c 55%, #171216 100%);
   border: 1px solid var(--border-steel);
   border-radius: 20px;
@@ -54,9 +54,13 @@ body,
 }
 
 @media (max-width: 500px) {
+  .stage-frame {
+    padding: 0;
+  }
+
   .portrait-shell {
-    width: 100vw;
-    height: 100vh;
+    width: 100%;
+    height: 100%;
     border-radius: 0;
     border: none;
   }

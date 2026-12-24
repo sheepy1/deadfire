@@ -111,10 +111,24 @@ interface PendingBucket {
   hitCount: number;
 }
 
+const HIGH_FREQ_DAMAGE_SOURCES = new Set<string>([
+  'burn',
+  'beam_ray',
+  'syn_overcharge_beam',
+  'syn_prism_beam',
+  'cyclone',
+  'syn_fire_tornado',
+  'syn_blizzard_vortex',
+  'syn_napalm_drone',
+  'syn_scorched_convoy',
+  'syn_arc_storm',
+]);
+
 /**
- * Pure 150ms sliding-window aggregator for high-frequency DoT damage popups.
- * Groups `event.dot === true` hits by `(enemyId, element)` within `windowMs`,
- * while emitting direct bursts, crits, executes, teleports, blocks, and immunes immediately.
+ * Pure 150ms sliding-window aggregator for high-frequency DoT and multi-tick beam/hazard popups.
+ * Groups `event.dot === true` and high-frequency sources (beam_ray, cyclone, fire zones, etc.)
+ * by `(enemyId, element)` within `windowMs`, while emitting direct bursts, executes, teleports,
+ * blocks, and immunes immediately.
  */
 export class DamageTextAggregator {
   readonly windowMs: number;
@@ -146,7 +160,8 @@ export class DamageTextAggregator {
       };
     }
 
-    if (!event.dot) {
+    const shouldAggregate = Boolean(event.dot) || HIGH_FREQ_DAMAGE_SOURCES.has(event.source);
+    if (!shouldAggregate) {
       const kind = resolveKind(event);
       return {
         enemyId: event.enemyId,

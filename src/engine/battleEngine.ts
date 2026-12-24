@@ -2916,7 +2916,7 @@ class DeterministicBattleEngine implements BattleEngine {
             const tankExecute = isTank && !e.isBoss && !e.isElite && e.hp / e.maxHp <= 0.2;
             this.applyDamageToEnemy(e, {
               source: h.source,
-              element: hasCryoPlow && wasFrozen ? 'ice' : 'physical',
+              element: 'physical',
               skillMult: dmgMult,
               applyKnockbackPx: kb,
               applyStunDur: hasStun ? 1.2 : 0,
@@ -3084,11 +3084,18 @@ class DeterministicBattleEngine implements BattleEngine {
             h.shotsLeft -= 1;
             const shockedFaster = this.hasSyn('syn_emp_swarm') && target.shockRemaining > 0;
             h.tickTimer = shockedFaster ? h.tickInterval * 0.5 : h.tickInterval;
-            const bombKind: ProjectileKind = this.hasSyn('syn_napalm_drone')
-              ? 'napalm_bomb'
-              : this.hasSyn('syn_cryo_drone')
-                ? 'cryo_bomb'
-                : 'drone_bomb';
+            const hasNapalm = this.hasSyn('syn_napalm_drone');
+            const hasCryo = this.hasSyn('syn_cryo_drone');
+            const bombKind: ProjectileKind =
+              hasNapalm && hasCryo
+                ? h.shotsLeft % 2 === 0
+                  ? 'napalm_bomb'
+                  : 'cryo_bomb'
+                : hasNapalm
+                  ? 'napalm_bomb'
+                  : hasCryo
+                    ? 'cryo_bomb'
+                    : 'drone_bomb';
             const bombElem: ElementType =
               bombKind === 'napalm_bomb'
                 ? 'fire'

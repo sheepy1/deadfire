@@ -124,12 +124,11 @@ export class MenvSaveProfileStore implements ProfileStore {
     if (this.debounceTimer) {
       clearTimeout(this.debounceTimer);
     }
-    return await new Promise<number | undefined>((resolve) => {
-      this.debounceTimer = setTimeout(() => {
-        this.debounceTimer = null;
-        void this.drain().then(resolve);
-      }, SAVE_DEBOUNCE_MS);
-    });
+    this.debounceTimer = setTimeout(() => {
+      this.debounceTimer = null;
+      void this.drain();
+    }, SAVE_DEBOUNCE_MS);
+    return undefined;
   }
 
   async flush(): Promise<void> {
@@ -141,16 +140,14 @@ export class MenvSaveProfileStore implements ProfileStore {
   }
 
   private async drain(): Promise<number | undefined> {
-    if (this.inFlight) {
-      await this.inFlight;
-    }
-    if (!this.dirty || !this.progressApi) {
-      return undefined;
-    }
-
     let lastVersion: number | undefined;
-    while (this.dirty) {
+    while (this.inFlight || this.dirty) {
+      if (this.inFlight) {
+        lastVersion = await this.inFlight;
+        continue;
+      }
       const batch = this.dirty;
+      if (!batch || !this.progressApi) break;
       this.dirty = null;
       this.inFlight = this.putWithRetry(batch.subjectKey, batch.profile);
       try {
