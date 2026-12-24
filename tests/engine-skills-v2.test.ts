@@ -720,28 +720,28 @@ describe('v0.3.1 Active Skill State Machines, T3 Branches, Rank Scaling & Parent
     internal.pendingSpawns.length = 0;
     internal.enemies.length = 2;
 
-    // Target A at (100, 320) has higher HP so highest_hp beam (triggerY=305) locks onto it first
+    // Target A at (100, 340) has higher HP so highest_hp beam (triggerY=330) locks onto it first
     const targetA = internal.enemies[0];
     targetA.x = 100;
-    targetA.y = 320;
+    targetA.y = 340;
     targetA.hp = 50000;
     targetA.maxHp = 50000;
     targetA.speed = 0;
 
-    // Target B at (440, 320) is ~37.68° away from Turret (270, 818)
+    // Target B at (440, 340) is ~39.15° away from Turret (270, 818)
     const targetB = internal.enemies[1];
     targetB.x = 440;
-    targetB.y = 320;
+    targetB.y = 340;
     targetB.hp = 30000;
     targetB.maxHp = 30000;
     targetB.speed = 0;
 
     internal.skillCooldowns.set('beam_ray', 0);
 
-    const angleA = Math.atan2(320 - 818, 100 - 270);
-    const angleB = Math.atan2(320 - 818, 440 - 270);
+    const angleA = Math.atan2(340 - 818, 100 - 270);
+    const angleB = Math.atan2(340 - 818, 440 - 270);
     const totalArcDeg = (Math.abs(angleB - angleA) * 180) / Math.PI;
-    expect(totalArcDeg).toBeCloseTo(37.68, 1);
+    expect(totalArcDeg).toBeCloseTo(39.15, 1);
 
     // Advance until beam enters tracking phase (0.08s acquiring -> tracking) locked onto Target A
     let lockedOnA = false;

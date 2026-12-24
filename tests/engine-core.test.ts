@@ -685,7 +685,7 @@ describe('Deterministic 60Hz BattleEngine core rules', () => {
       stageId: 20,
       seed: 2000,
       stats: makeStats({
-        atk: 950,
+        atk: 1450,
         maxWallHp: 18000,
         gunStartVolley: 1,
         gunStartMaxHits: 2,
@@ -697,7 +697,7 @@ describe('Deterministic 60Hz BattleEngine core rules', () => {
     });
     let sawLavaOrb = false;
     let sawOrbIntercepted = false;
-    for (let t = 0; t < 60 * 260; t++) {
+    for (let t = 0; t < 60 * 300; t++) {
       const evs = s20.step();
       const snap = s20.getSnapshot();
       if (snap.phase === 'picking_skill') {

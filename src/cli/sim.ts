@@ -396,13 +396,20 @@ function createArchetypePicker(
 
       // Avoid converting main gun or drone to an element that a monster on this stage is 100% immune to
       // unless we already have a ranged off-element active skill to kill immune elites.
-      const convElem = gunSynElem[o.cardId] ?? (o.cardId === 'syn_cryo_drone' ? 'ice' : undefined);
+      const convElem =
+        gunSynElem[o.cardId] ??
+        (o.cardId === 'syn_cryo_drone'
+          ? 'ice'
+          : o.cardId === 'syn_napalm_drone'
+            ? 'fire'
+            : undefined);
       if (convElem && immuneElems.has(convElem)) {
         const hasRangedOffElementSkill = snap.activeSkills.some((s) => {
           if (s.skillId === 'armored_car') return false;
           if (convElem === 'ice')
             return s.skillId !== 'dry_ice' && s.skillId !== 'cyclone' && s.skillId !== 'drone_strike';
-          if (convElem === 'fire') return s.skillId !== 'thermobaric' && s.skillId !== 'cyclone';
+          if (convElem === 'fire')
+            return s.skillId !== 'thermobaric' && s.skillId !== 'cyclone' && s.skillId !== 'drone_strike';
           if (convElem === 'electric') return s.skillId !== 'emp_strike';
           return true;
         });
@@ -445,11 +452,18 @@ function createCasualCorePicker(): OfferPicker {
 function createBranchLockedPicker(
   pair: SkillBranchPair,
   branch: 'A' | 'B',
+  stageId: number,
 ): OfferPicker {
   const targetT3 = branch === 'A' ? pair.branchA : pair.branchB;
   const forbiddenT3 = branch === 'A' ? pair.branchB : pair.branchA;
   const targetPrereq = branch === 'A' ? pair.prereqA : pair.prereqB;
   const altPrereq = branch === 'A' ? pair.prereqB : pair.prereqA;
+  const immuneElems = getStageImmuneElements('campaign', stageId);
+  const gunSynElem: Partial<Record<CardId, string>> = {
+    syn_spread_fire: 'fire',
+    syn_frost_rifle: 'ice',
+    syn_volt_rifle: 'electric',
+  };
 
   const gunPriority: readonly CardId[] = [
     'gun_dmg',
@@ -463,15 +477,26 @@ function createBranchLockedPicker(
     'gun_range',
   ];
 
-  return (offers) => {
+  return (offers, snap) => {
     let bestOffer = offers[0];
     let bestScore = -1e9;
 
     for (let i = 0; i < offers.length; i++) {
       const o = offers[i];
       let score = 0;
+      const convElem = gunSynElem[o.cardId];
       if (o.cardId === forbiddenT3) {
         score = -10000;
+      } else if (convElem && immuneElems.has(convElem)) {
+        // Avoid converting the main gun to an element that an elite on this stage is 100% immune to
+        const hasOffElementSkill = snap.activeSkills.some((s) => {
+          if (s.skillId === 'armored_car') return false;
+          if (convElem === 'ice') return s.skillId !== 'dry_ice' && s.skillId !== 'cyclone';
+          if (convElem === 'fire') return s.skillId !== 'thermobaric' && s.skillId !== 'cyclone';
+          if (convElem === 'electric') return s.skillId !== 'emp_strike';
+          return true;
+        });
+        score = hasOffElementSkill ? 900 : -9000;
       } else if (o.cardId === targetT3) {
         score = 5000;
       } else if (o.cardId === targetPrereq) {
@@ -504,13 +529,15 @@ function createBranchLockedPicker(
 }
 
 function createWhiteboardGunOnlyPicker(): OfferPicker {
-  // Never picks active skills or gun_range so effectiveGunTriggerY remains exactly 260
+  // Strictly avoid gun_range (-10000) even below active_skill (-5000) so effectiveGunTriggerY stays 260
   return (offers) => {
     let bestOffer = offers[0];
     let bestScore = -1e9;
     for (const o of offers) {
       let score = 0;
-      if (o.cardId === 'gun_range' || o.kind === 'active_skill') {
+      if (o.cardId === 'gun_range') {
+        score = -10000;
+      } else if (o.kind === 'active_skill') {
         score = -5000;
       } else if (o.kind === 'gun_upgrade') {
         score = o.cardId === 'gun_dmg' ? 500 : o.cardId === 'gun_crit' ? 400 : 300;
@@ -581,6 +608,7 @@ export function simulateRun(opts: {
   stopAtEndlessWave?: number;
   stopAtFirstGunShot?: boolean;
   stopAtLevel?: number;
+  assertGunTriggerY?: number;
 }): SimRunResult {
   const engine = createBattleEngine({
     mode: opts.mode,
@@ -651,6 +679,15 @@ export function simulateRun(opts: {
     const events = engine.step();
     ticks += 1;
     const snap = engine.getSnapshot();
+
+    if (
+      opts.assertGunTriggerY !== undefined &&
+      snap.effectiveGunTriggerY !== opts.assertGunTriggerY
+    ) {
+      throw new Error(
+        `effectiveGunTriggerY drifted to ${snap.effectiveGunTriggerY} (expected ${opts.assertGunTriggerY}, stage=${opts.stageId}, seed=${opts.seed}, tick=${ticks})`,
+      );
+    }
 
     if (
       Number.isNaN(snap.wallHp) ||
@@ -761,9 +798,11 @@ export function simulateRun(opts: {
           ) {
             telemetry.midfieldEffectiveDmg += eff;
           }
-          const k = enemyKindById.get(ev.enemyId);
-          if (k === 'spitter') spitterHitIds.add(ev.enemyId);
-          if (k === 'lava_orb') lavaOrbHitIds.add(ev.enemyId);
+          if (ev.source === 'gun') {
+            const k = enemyKindById.get(ev.enemyId);
+            if (k === 'spitter') spitterHitIds.add(ev.enemyId);
+            if (k === 'lava_orb') lavaOrbHitIds.add(ev.enemyId);
+          }
         }
       } else if (ev.type === 'enemy_killed') {
         telemetry.totalKills += 1;
@@ -773,8 +812,6 @@ export function simulateRun(opts: {
           telemetry.nonSummonedKillYSum += ev.y;
           telemetry.nonSummonedKillCount += 1;
         }
-        if (ev.kind === 'spitter') spitterHitIds.add(ev.enemyId);
-        if (ev.kind === 'lava_orb') lavaOrbHitIds.add(ev.enemyId);
       }
     }
 
@@ -853,6 +890,14 @@ export function simulateRun(opts: {
       }
       engine.dispatch({ type: 'pick_card', cardId: choice.offer.cardId });
       const afterPick = engine.getSnapshot();
+      if (
+        opts.assertGunTriggerY !== undefined &&
+        afterPick.effectiveGunTriggerY !== opts.assertGunTriggerY
+      ) {
+        throw new Error(
+          `effectiveGunTriggerY drifted to ${afterPick.effectiveGunTriggerY} after pick ${choice.offer.cardId} (expected ${opts.assertGunTriggerY})`,
+        );
+      }
       checkLv10Snapshot(afterPick);
       prevSnap = afterPick;
       if (
@@ -992,10 +1037,10 @@ export interface T3PairBenchRow {
 export interface NineGateReport {
   gates: GateCheckResult[];
   allPassed: boolean;
-  avgKillYBlankMid: number;
+  avgKillYMatched: number;
   avgKillYBlank: number;
+  avgKillYEarly: number;
   avgKillYMidMatched: number;
-  avgKillYMidRaw: number | null;
   avgKillYEndgame: number | null;
   spawnKillLt100Pct: number;
   spawnKillLt115Pct: number;
@@ -1059,6 +1104,7 @@ function runRangedCoverageBench(): {
       stats: blankStats,
       picker: gunOnlyPicker,
       maxTicks: 60 * 300,
+      assertGunTriggerY: COMBAT_ZONES.GUN_BASE_TRIGGER_Y,
     });
     spitterElig += res.telemetry.spittersEligible;
     spitterHit += res.telemetry.spittersHit;
@@ -1089,6 +1135,7 @@ function runRangedCoverageBench(): {
       stats: stage20WhiteboardRangeStats,
       picker: gunOnlyPicker,
       maxTicks: 60 * 480,
+      assertGunTriggerY: COMBAT_ZONES.GUN_BASE_TRIGGER_Y,
     });
     orbElig += res.telemetry.lavaOrbsEligible;
     orbHit += res.telemetry.lavaOrbsHit;
@@ -1154,8 +1201,6 @@ function effectiveClearDps(res: SimRunResult): number {
 function runArchetypeBenchmark(
   seedsPerScenario: number,
   globalAcc: TelemetryAccumulator,
-  midMatchedAcc: TelemetryAccumulator,
-  midRawAcc: TelemetryAccumulator,
 ): { cvPct: number; rows: ArchetypeBenchRow[] } {
   const rows: ArchetypeBenchRow[] = [];
 
@@ -1180,7 +1225,6 @@ function runArchetypeBenchmark(
         maxTicks: 60 * 480,
       });
       mergeTelemetry(globalAcc, r14.telemetry);
-      mergeTelemetry(midRawAcc, r14.telemetry);
       s14Sum += effectiveClearDps(r14);
 
       const r19 = simulateRun({
@@ -1192,8 +1236,6 @@ function runArchetypeBenchmark(
         maxTicks: 60 * 480,
       });
       mergeTelemetry(globalAcc, r19.telemetry);
-      mergeTelemetry(midMatchedAcc, r19.telemetry);
-      mergeTelemetry(midRawAcc, r19.telemetry);
       s19Sum += effectiveClearDps(r19);
 
       const rEnd = simulateRun({
@@ -1248,9 +1290,6 @@ function runT3PairBenchmark(
       startingSkillOverride: pair.skillId,
     });
 
-    const pickerA = createBranchLockedPicker(pair, 'A');
-    const pickerB = createBranchLockedPicker(pair, 'B');
-
     let dpsASum = 0;
     let dpsBSum = 0;
     let skillDpsASum = 0;
@@ -1262,6 +1301,8 @@ function runT3PairBenchmark(
     // Evaluate on both Stage 14 (high-speed mixed) & Stage 19 (all-monster full roster)
     const benchStages = [14, 19] as const;
     for (const stageId of benchStages) {
+      const pickerA = createBranchLockedPicker(pair, 'A', stageId);
+      const pickerB = createBranchLockedPicker(pair, 'B', stageId);
       for (let s = 0; s < seedsPerPair; s++) {
         const seed = 86000 + pi * 500 + stageId * 17 + s * 43;
 
@@ -1326,8 +1367,8 @@ function runT3PairBenchmark(
 
 function buildNineGateReport(params: {
   blankAcc: TelemetryAccumulator;
+  earlyAcc: TelemetryAccumulator;
   midMatchedAcc: TelemetryAccumulator;
-  midRawAcc: TelemetryAccumulator | null;
   endgameAcc: TelemetryAccumulator | null;
   globalAcc: TelemetryAccumulator;
   firstShot: { avgSec: number; maxSec: number };
@@ -1343,8 +1384,8 @@ function buildNineGateReport(params: {
 }): NineGateReport {
   const {
     blankAcc,
+    earlyAcc,
     midMatchedAcc,
-    midRawAcc,
     endgameAcc,
     globalAcc,
     firstShot,
@@ -1358,20 +1399,23 @@ function buildNineGateReport(params: {
     blankAcc.nonSummonedKillCount > 0
       ? blankAcc.nonSummonedKillYSum / blankAcc.nonSummonedKillCount
       : 0;
+  const avgKillYEarly =
+    earlyAcc.nonSummonedKillCount > 0
+      ? earlyAcc.nonSummonedKillYSum / earlyAcc.nonSummonedKillCount
+      : 0;
   const avgKillYMidMatched =
     midMatchedAcc.nonSummonedKillCount > 0
       ? midMatchedAcc.nonSummonedKillYSum / midMatchedAcc.nonSummonedKillCount
       : 0;
-  const avgKillYBlankMid =
-    blankAcc.nonSummonedKillCount > 0 && midMatchedAcc.nonSummonedKillCount > 0
-      ? (avgKillYBlank + avgKillYMidMatched) / 2
-      : blankAcc.nonSummonedKillCount > 0
-        ? avgKillYBlank
-        : avgKillYMidMatched;
-  const avgKillYMidRaw =
-    midRawAcc && midRawAcc.nonSummonedKillCount > 0
-      ? midRawAcc.nonSummonedKillYSum / midRawAcc.nonSummonedKillCount
-      : null;
+  const matchedKillYSum =
+    blankAcc.nonSummonedKillYSum +
+    earlyAcc.nonSummonedKillYSum +
+    midMatchedAcc.nonSummonedKillYSum;
+  const matchedKillCount =
+    blankAcc.nonSummonedKillCount +
+    earlyAcc.nonSummonedKillCount +
+    midMatchedAcc.nonSummonedKillCount;
+  const avgKillYMatched = matchedKillCount > 0 ? matchedKillYSum / matchedKillCount : 0;
   const avgKillYEndgame =
     endgameAcc && endgameAcc.nonSummonedKillCount > 0
       ? endgameAcc.nonSummonedKillYSum / endgameAcc.nonSummonedKillCount
@@ -1413,9 +1457,9 @@ function buildNineGateReport(params: {
     rangedCov.lavaOrbCoveragePct === 100;
 
   const cohortBreakdown = [
-    `blank=${avgKillYBlank.toFixed(1)}`,
-    `mid(S15-20)=${avgKillYMidMatched.toFixed(1)}`,
-    ...(avgKillYMidRaw !== null ? [`midRaw=${avgKillYMidRaw.toFixed(1)}`] : []),
+    `blank(S1-4)=${avgKillYBlank.toFixed(1)}[n=${blankAcc.nonSummonedKillCount}]`,
+    `early(S6-10)=${avgKillYEarly.toFixed(1)}[n=${earlyAcc.nonSummonedKillCount}]`,
+    `mid(S15-20)=${avgKillYMidMatched.toFixed(1)}[n=${midMatchedAcc.nonSummonedKillCount}]`,
     ...(avgKillYEndgame !== null ? [`endgame=${avgKillYEndgame.toFixed(1)}`] : []),
   ].join(', ');
 
@@ -1423,9 +1467,10 @@ function buildNineGateReport(params: {
     {
       id: 1,
       name: 'avgKillY',
-      valueStr: `${avgKillYBlankMid.toFixed(1)} px (${cohortBreakdown})`,
-      targetStr: '300–520 px (blank/mid matched)',
-      passed: avgKillYBlankMid >= 300 && avgKillYBlankMid <= 520,
+      valueStr: `${avgKillYMatched.toFixed(1)} px (${cohortBreakdown})`,
+      targetStr: '300–520 px (kill-weighted matched)',
+      passed:
+        matchedKillCount > 0 && avgKillYMatched >= 300 && avgKillYMatched <= 520,
     },
     {
       id: 2,
@@ -1492,10 +1537,10 @@ function buildNineGateReport(params: {
   return {
     gates,
     allPassed: gates.every((g) => g.passed),
-    avgKillYBlankMid: Number(avgKillYBlankMid.toFixed(1)),
+    avgKillYMatched: Number(avgKillYMatched.toFixed(1)),
     avgKillYBlank: Number(avgKillYBlank.toFixed(1)),
+    avgKillYEarly: Number(avgKillYEarly.toFixed(1)),
     avgKillYMidMatched: Number(avgKillYMidMatched.toFixed(1)),
-    avgKillYMidRaw: avgKillYMidRaw !== null ? Number(avgKillYMidRaw.toFixed(1)) : null,
     avgKillYEndgame: avgKillYEndgame !== null ? Number(avgKillYEndgame.toFixed(1)) : null,
     spawnKillLt100Pct: Number(spawnKillLt100Pct.toFixed(3)),
     spawnKillLt115Pct: Number(spawnKillLt115Pct.toFixed(2)),
@@ -1564,19 +1609,21 @@ export function runQuickSim(outputJson = false): NineGateReport {
     stopAtEndlessWave?: number;
   }[] = [
     { label: 'Stage 1 (blank / fire)', mode: 'campaign', stageId: 1, tier: 'blank', archetype: 'fire', seed: 1001 },
-    { label: 'Stage 5 Boss (blank / ice)', mode: 'campaign', stageId: 5, tier: 'blank', archetype: 'ice', seed: 1004 },
-    { label: 'Stage 8 (blank / electric)', mode: 'campaign', stageId: 8, tier: 'blank', archetype: 'electric', seed: 1008 },
-    { label: 'Stage 5 Boss (early / electric)', mode: 'campaign', stageId: 5, tier: 'early', archetype: 'electric', seed: 1005 },
-    { label: 'Stage 10 Boss (mid / ice)', mode: 'campaign', stageId: 10, tier: 'mid', archetype: 'ice', seed: 1010 },
+    { label: 'Stage 3 (blank / ice)', mode: 'campaign', stageId: 3, tier: 'blank', archetype: 'ice', seed: 1003 },
+    { label: 'Stage 4 (blank / electric)', mode: 'campaign', stageId: 4, tier: 'blank', archetype: 'electric', seed: 1004 },
+    { label: 'Stage 7 (early / fire)', mode: 'campaign', stageId: 7, tier: 'early', archetype: 'fire', seed: 1007 },
+    { label: 'Stage 10 Boss (early / electric)', mode: 'campaign', stageId: 10, tier: 'early', archetype: 'electric', seed: 1010 },
     { label: 'Stage 15 Boss (mid / gun_convoy)', mode: 'campaign', stageId: 15, tier: 'mid', archetype: 'gun_convoy', seed: 1015 },
-    { label: 'Stage 20 Boss (endgame / beam_drone)', mode: 'campaign', stageId: 20, tier: 'endgame', archetype: 'beam_drone', seed: 1020 },
+    { label: 'Stage 18 (mid / ice)', mode: 'campaign', stageId: 18, tier: 'mid', archetype: 'ice', seed: 1018 },
+    { label: 'Stage 20 Boss (mid / beam_drone)', mode: 'campaign', stageId: 20, tier: 'mid', archetype: 'beam_drone', seed: 1020 },
+    { label: 'Stage 20 Boss (endgame / beam_drone)', mode: 'campaign', stageId: 20, tier: 'endgame', archetype: 'beam_drone', seed: 1021 },
     { label: 'Endless 20w (endgame / gun_convoy)', mode: 'endless', stageId: 1, tier: 'endgame', archetype: 'gun_convoy', seed: 2020, stopAtEndlessWave: 20 },
   ];
 
   const globalAcc = createAccumulator();
   const blankAcc = createAccumulator();
+  const earlyAcc = createAccumulator();
   const midMatchedAcc = createAccumulator();
-  const midRawAcc = createAccumulator();
   const endgameAcc = createAccumulator();
 
   if (!outputJson) {
@@ -1606,13 +1653,12 @@ export function runQuickSim(outputJson = false): NineGateReport {
     }
 
     mergeTelemetry(globalAcc, res.telemetry);
-    if (c.mode === 'campaign' && c.tier === 'blank') {
+    if (c.mode === 'campaign' && c.tier === 'blank' && c.stageId >= 1 && c.stageId <= 4) {
       mergeTelemetry(blankAcc, res.telemetry);
-    } else if (c.mode === 'campaign' && c.tier === 'mid') {
-      mergeTelemetry(midRawAcc, res.telemetry);
-      if (c.stageId >= 15) {
-        mergeTelemetry(midMatchedAcc, res.telemetry);
-      }
+    } else if (c.mode === 'campaign' && c.tier === 'early' && c.stageId >= 6 && c.stageId <= 10) {
+      mergeTelemetry(earlyAcc, res.telemetry);
+    } else if (c.mode === 'campaign' && c.tier === 'mid' && c.stageId >= 15 && c.stageId <= 20) {
+      mergeTelemetry(midMatchedAcc, res.telemetry);
     } else if (c.mode === 'campaign' && c.tier === 'endgame') {
       mergeTelemetry(endgameAcc, res.telemetry);
     }
@@ -1635,13 +1681,13 @@ export function runQuickSim(outputJson = false): NineGateReport {
   const firstShot = runStage1FirstShotBench(10);
   const rangedCov = runRangedCoverageBench();
   const branchBuild = runBranchBuildRateBench(4); // 4 cores x 4 = 16 quick samples
-  const archBench = runArchetypeBenchmark(1, globalAcc, midMatchedAcc, midRawAcc);
+  const archBench = runArchetypeBenchmark(1, globalAcc);
   const t3Bench = runT3PairBenchmark(1, globalAcc);
 
   const report = buildNineGateReport({
     blankAcc,
+    earlyAcc,
     midMatchedAcc,
-    midRawAcc,
     endgameAcc,
     globalAcc,
     firstShot,
@@ -1669,8 +1715,8 @@ export function runFullSim(outputJson = false): NineGateReport {
 
   const globalAcc = createAccumulator();
   const blankAcc = createAccumulator();
+  const earlyAcc = createAccumulator();
   const midMatchedAcc = createAccumulator();
-  const midRawAcc = createAccumulator();
   const endgameAcc = createAccumulator();
 
   const tierStageRows: {
@@ -1722,10 +1768,11 @@ export function runFullSim(outputJson = false): NineGateReport {
         }
         mergeTelemetry(globalAcc, res.telemetry);
         if (tier === 'blank') {
-          mergeTelemetry(blankAcc, res.telemetry);
+          if (st.id >= 1 && st.id <= 4) {
+            mergeTelemetry(blankAcc, res.telemetry);
+          }
         } else if (tier === 'mid') {
-          mergeTelemetry(midRawAcc, res.telemetry);
-          if (st.id >= 15) {
+          if (st.id >= 15 && st.id <= 20) {
             mergeTelemetry(midMatchedAcc, res.telemetry);
           }
         } else {
@@ -1751,6 +1798,42 @@ export function runFullSim(outputJson = false): NineGateReport {
         avgPeakDps: Math.round(dpsSum / ARCHETYPES.length),
       });
     }
+  }
+
+  // 1b. Early-tier progression-matched Chapter 2 cohort (S6–S10 x 5 archetypes = 25 runs)
+  const earlyStageRows: {
+    stageId: number;
+    winRate: number;
+    avgDurSec: number;
+  }[] = [];
+  for (let stageId = 6; stageId <= 10; stageId++) {
+    let wins = 0;
+    let durSum = 0;
+    for (let ai = 0; ai < ARCHETYPES.length; ai++) {
+      const arch = ARCHETYPES[ai];
+      const stats = buildTierStats('early', arch);
+      const seed = 10000 + stageId * 100 + ai * 7 + 4;
+      const res = simulateRun({
+        mode: 'campaign',
+        stageId,
+        seed,
+        stats,
+        picker: createArchetypePicker(arch, 'campaign', stageId),
+        maxTicks: 60 * 480,
+      });
+      if (res.timedOut) {
+        throw new Error(`Timeout in full sim: tier=early stage=${stageId} arch=${arch}`);
+      }
+      mergeTelemetry(globalAcc, res.telemetry);
+      mergeTelemetry(earlyAcc, res.telemetry);
+      if (res.summary.victory) wins += 1;
+      durSum += res.summary.durationSec;
+    }
+    earlyStageRows.push({
+      stageId,
+      winRate: wins / ARCHETYPES.length,
+      avgDurSec: durSum / ARCHETYPES.length,
+    });
   }
 
   // 2. Endless regression: 3 tiers x 5 archetypes x 2 seeds = 30 runs
@@ -1801,13 +1884,13 @@ export function runFullSim(outputJson = false): NineGateReport {
   const firstShot = runStage1FirstShotBench(40);
   const rangedCov = runRangedCoverageBench();
   const branchBuild = runBranchBuildRateBench(15); // 4 cores x 15 = 60 runs
-  const archBench = runArchetypeBenchmark(3, globalAcc, midMatchedAcc, midRawAcc); // 5 x 3 x 3 = 45 runs
+  const archBench = runArchetypeBenchmark(3, globalAcc); // 5 x 3 x 3 = 45 runs
   const t3Bench = runT3PairBenchmark(3, globalAcc); // 7 x 2 stages x 3 seeds x 2 branches = 84 runs
 
   const report = buildNineGateReport({
     blankAcc,
+    earlyAcc,
     midMatchedAcc,
-    midRawAcc,
     endgameAcc,
     globalAcc,
     firstShot,
@@ -1820,6 +1903,7 @@ export function runFullSim(outputJson = false): NineGateReport {
   const elapsedMs = Date.now() - startMs;
   const totalBattles =
     tiers.length * STAGES.length * ARCHETYPES.length +
+    earlyStageRows.length * ARCHETYPES.length +
     tiers.length * ARCHETYPES.length * 2 +
     40 +
     5 +

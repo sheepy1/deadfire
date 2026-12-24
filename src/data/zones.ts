@@ -63,7 +63,7 @@ export const COMBAT_ZONES = {
   CAR_BASE_TRIGGER_Y: 430,
   /** car_patrol trigger relaxation per stack (+120 px -> 1 stack covers spitter@340) */
   CAR_PATROL_BONUS_PX: 120,
-  /** core_bastion passive armored car alert line bonus (+40 px -> 420) */
+  /** core_bastion passive armored car alert line bonus (+40 px -> 390) */
   CORE_BASTION_TRIGGER_BONUS_PX: 40,
   /** Stage 20 lava_orb auto top-priority intercept line (alias for 01 §2.1) */
   LAVA_ORB_INTERCEPT_Y: 480,

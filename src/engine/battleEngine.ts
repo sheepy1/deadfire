@@ -4002,9 +4002,9 @@ class DeterministicBattleEngine implements BattleEngine {
           }
 
           let desiredDist: number = Math.max(
-          260,
-          BASE_STATS.TURRET_Y - this.getSkillEffectiveTriggerY('beam_ray'),
-        );
+            260,
+            BASE_STATS.TURRET_Y - this.getSkillEffectiveTriggerY('beam_ray'),
+          );
           if (target) {
             const dx = target.x - h.x;
             const dy = target.y - h.y;
