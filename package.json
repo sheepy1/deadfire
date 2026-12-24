@@ -11,6 +11,9 @@
     "preview": "vite preview",
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.web.json",
     "test": "vitest run",
+    "sim": "tsx src/cli/sim.ts",
+    "build:atlas": "tsx scripts/build-atlas.ts",
+    "build:audio": "tsx scripts/build-audio.ts",
     "verify": "medeo verify --json"
   },
   "dependencies": {

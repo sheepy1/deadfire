@@ -2,6 +2,7 @@ node_modules/
 dist/
 .medeo/
 .memo/
+.claude/
 assets-src/
 .DS_Store
 *.log
