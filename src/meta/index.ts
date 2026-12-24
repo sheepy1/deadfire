@@ -18,6 +18,7 @@ export type {
   ProgressStats,
 } from './types';
 export { DAILY_FREE_SWEEP_LIMIT, MAX_GEM_INVENTORY, PROFILE_SCHEMA_VERSION } from './types';
+export * from './reducers';
 
 const RARITY_RANK: Record<GemRarity, number> = {
   common: 1,
