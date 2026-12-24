@@ -50,6 +50,7 @@ export const PITCH_JITTER_MAX = 1.06;
 export const CAR_ENGINE_PITCH_RATE = 0.62;
 export const EMP_TELEGRAPH_PITCH_RATE = 1.22;
 export const BEAM_HEAT_RATE_TABLE = [0.94, 1.02, 1.1, 1.18] as const;
+export const BEAM_HEAT_PULSE_FADE_MS = 260;
 
 export function computeBeamFocusHeatRate(focusHeat: 0 | 1 | 2 | 3): number {
   if (focusHeat <= 0) return BEAM_HEAT_RATE_TABLE[0];
@@ -372,23 +373,38 @@ export class AudioManager {
 
   /**
    * Smoothly modulates active beam_hum playback rate (0.94x -> 1.18x) by beam focusHeat stage (0..3).
+   * Because beam_hum.mp3 is a short (~0.42s) one-shot, upward heat transitions after the prior
+   * one-shot finishes trigger a subtle, faded one-shot pulse at the new stage rate (zero loop risk).
    */
   updateBeamFocusHeat(heat: 0 | 1 | 2 | 3): void {
-    if (this.currentBeamFocusHeat === heat) return;
+    const prevHeat = this.currentBeamFocusHeat;
+    if (prevHeat === heat) return;
     this.currentBeamFocusHeat = heat;
+    if (heat <= 0) {
+      this.activeBeamSoundId = null;
+      return;
+    }
     if (this.paused || this.muted || !hasBrowserAudio()) return;
-    if (this.activeBeamSoundId === null) return;
 
+    const rate = computeBeamFocusHeatRate(heat);
     const beamHowl = this.sfxPool.get('beam_hum');
-    if (!beamHowl) return;
     try {
-      if (beamHowl.playing(this.activeBeamSoundId)) {
-        beamHowl.rate(computeBeamFocusHeatRate(heat), this.activeBeamSoundId);
-      } else {
-        this.activeBeamSoundId = null;
+      if (
+        this.activeBeamSoundId !== null &&
+        beamHowl &&
+        beamHowl.playing(this.activeBeamSoundId)
+      ) {
+        beamHowl.rate(rate, this.activeBeamSoundId);
+        return;
       }
+      this.activeBeamSoundId = null;
     } catch {
-      // Ignore rate modulation failures silently
+      this.activeBeamSoundId = null;
+    }
+
+    if (heat > prevHeat) {
+      const pulseVolume = Number((0.46 + heat * 0.06).toFixed(3));
+      this.playSfx('beam_hum', pulseVolume, rate, BEAM_HEAT_PULSE_FADE_MS);
     }
   }
 

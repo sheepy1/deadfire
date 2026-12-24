@@ -7,9 +7,11 @@ import {
   L1_ATLAS_BUDGET_BYTES,
 } from '../src/scene/atlasManifest';
 import {
+  BattleScene,
   CAR_BRAKE_SLAM_SCALE_Y,
   CAR_GUIDE_SPRITE_COUNT,
   CAR_PLOW_VIBRATION_PX,
+  CAR_RETREAT_FADE_SEC,
   CYCLONE_MAX_LEAN_RAD,
   DRONE_SHADOW_OFFSET_Y,
   GUN_GUIDE_SPRITE_COUNT,
@@ -52,6 +54,54 @@ describe('Floating damage text anti-occlusion clamp (04 §1.2)', () => {
     expect(clampDamageTextSpawnY(147.9, true)).toBe(148);
     expect(clampDamageTextSpawnY(148, true)).toBe(148);
     expect(clampDamageTextSpawnY(260, true)).toBe(260);
+  });
+
+  it('strictly preserves the 108 / 148 anti-occlusion floor throughout updateDamageTexts rise animation', () => {
+    const updateDamageTexts = (
+      BattleScene.prototype as unknown as {
+        updateDamageTexts(this: { isBossActive: boolean; damageTexts: unknown[] }, dtMs: number): void;
+      }
+    ).updateDamageTexts;
+
+    const runRiseCheck = (bossActive: boolean, startY: number, expectedFloor: number) => {
+      let lastY = startY;
+      const slot = {
+        active: true,
+        x: 270,
+        y: startY,
+        vx: 0,
+        risePx: 54,
+        lifeMs: 800,
+        maxLifeMs: 800,
+        baseScale: 1,
+        popScale: 1.4,
+        isPunchy: true,
+        text: {
+          visible: true,
+          alpha: 1,
+          position: {
+            set: (_x: number, y: number) => {
+              lastY = y;
+            },
+          },
+          scale: {
+            set: () => {},
+          },
+        },
+      };
+      const fakeScene = { isBossActive: bossActive, damageTexts: [slot] };
+
+      for (let step = 0; step < 15; step++) {
+        updateDamageTexts.call(fakeScene, 50);
+        expect(lastY).toBeGreaterThanOrEqual(expectedFloor);
+      }
+      expect(lastY).toBe(expectedFloor);
+    };
+
+    runRiseCheck(false, DAMAGE_TEXT_SAFE_MIN_Y, DAMAGE_TEXT_SAFE_MIN_Y);
+    runRiseCheck(false, DAMAGE_TEXT_SAFE_MIN_Y + 20, DAMAGE_TEXT_SAFE_MIN_Y);
+    runRiseCheck(true, DAMAGE_TEXT_BOSS_SAFE_MIN_Y, DAMAGE_TEXT_BOSS_SAFE_MIN_Y);
+    runRiseCheck(true, DAMAGE_TEXT_BOSS_SAFE_MIN_Y + 24, DAMAGE_TEXT_BOSS_SAFE_MIN_Y);
   });
 });
 
@@ -142,6 +192,7 @@ describe('v0.3.1 zero-atlas-delta skill VFX helpers (04 §1)', () => {
   it('scales armored car plowing sparks, tread dust, and ±1.2px vibration with pushedCount', () => {
     expect(CAR_BRAKE_SLAM_SCALE_Y).toBe(0.92);
     expect(CAR_PLOW_VIBRATION_PX).toBe(1.2);
+    expect(CAR_RETREAT_FADE_SEC).toBe(0.45);
 
     const idle = computeCarPlowVfxParams(0);
     const light = computeCarPlowVfxParams(2);

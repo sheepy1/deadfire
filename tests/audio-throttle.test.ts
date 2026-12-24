@@ -1,8 +1,9 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   AudioManager,
+  BEAM_HEAT_PULSE_FADE_MS,
   BEAM_HEAT_RATE_TABLE,
   CAR_ENGINE_PITCH_RATE,
   EMP_TELEGRAPH_PITCH_RATE,
@@ -13,6 +14,7 @@ import {
   computeBeamFocusHeatRate,
   getAudioManager,
   selectThrottledSounds,
+  type SfxId,
 } from '../src/audio/AudioManager';
 import type { BattleEvent } from '../src/engine/types';
 
@@ -408,5 +410,122 @@ describe('v0.3.1 audio pitch/volume envelopes & focusHeat modulation (04 §1.1)'
 
     expect(counts.get('wall_hit')).toBe(MAX_SAME_SFX_PER_FRAME);
     expect(counts.get('emp_zap')).toBe(MAX_SAME_SFX_PER_FRAME);
+  });
+
+  it('re-triggers/modulates beam_hum across 0 -> 1 -> 2 -> 3 at rates 1.02, 1.10, 1.18 when prior one-shot stops, and respects mute/pause/non-increasing heat', () => {
+    interface FakeBeamHowl {
+      play: () => number;
+      playing: (id?: number) => boolean;
+      rate: (rate: number, id?: number) => void;
+      volume: (vol: number, id?: number) => void;
+      fade: (from: number, to: number, durMs: number, id?: number) => void;
+    }
+
+    let nextSoundId = 1;
+    const playingIds = new Set<number>();
+    const playIds: number[] = [];
+    const rateCalls: Array<{ rate: number; id: number | undefined }> = [];
+    const volumeCalls: Array<{ volume: number; id: number | undefined }> = [];
+    const fadeCalls: Array<{ from: number; to: number; durMs: number; id: number | undefined }> = [];
+
+    const fakeBeamHowl: FakeBeamHowl = {
+      play: () => {
+        const id = nextSoundId++;
+        playingIds.add(id);
+        playIds.push(id);
+        return id;
+      },
+      playing: (id?: number) => (id !== undefined ? playingIds.has(id) : playingIds.size > 0),
+      rate: (rate: number, id?: number) => {
+        rateCalls.push({ rate, id });
+      },
+      volume: (volume: number, id?: number) => {
+        volumeCalls.push({ volume, id });
+      },
+      fade: (from: number, to: number, durMs: number, id?: number) => {
+        fadeCalls.push({ from, to, durMs, id });
+      },
+    };
+
+    vi.stubGlobal('window', { Audio: function FakeAudio() {} });
+    const mgr = new AudioManager();
+    try {
+      const sfxPool = (mgr as unknown as { sfxPool: Map<SfxId, FakeBeamHowl> }).sfxPool;
+      sfxPool.set('beam_hum', fakeBeamHowl);
+
+      // Initial beam_ray cast starts sound #1 at 0.94x
+      mgr.consumeEvents([
+        { type: 'skill_cast', skillId: 'beam_ray', x: 270, y: 818, targetX: 270, targetY: 320 },
+      ]);
+      expect(playIds).toEqual([1]);
+      expect(rateCalls[0]).toEqual({ rate: 0.94, id: 1 });
+
+      // Stage 0 -> 1 while initial one-shot is still playing: modulates in-place to 1.02x
+      mgr.updateBeamFocusHeat(1);
+      expect(playIds).toEqual([1]);
+      expect(rateCalls[1]).toEqual({ rate: 1.02, id: 1 });
+
+      // Simulate 0.42s one-shot finishing before stage 2 (t = 0.68s)
+      playingIds.delete(1);
+      mgr.updateBeamFocusHeat(2);
+      expect(playIds).toEqual([1, 2]);
+      expect(rateCalls[2]).toEqual({ rate: 1.1, id: 2 });
+      expect(fadeCalls).toHaveLength(1);
+      expect(fadeCalls[0]).toMatchObject({ durMs: BEAM_HEAT_PULSE_FADE_MS, id: 2 });
+
+      // Simulate stage 2 one-shot finishing before stage 3 (t = 1.08s)
+      playingIds.delete(2);
+      mgr.updateBeamFocusHeat(3);
+      expect(playIds).toEqual([1, 2, 3]);
+      expect(rateCalls[3]).toEqual({ rate: 1.18, id: 3 });
+      expect(fadeCalls).toHaveLength(2);
+      expect(fadeCalls[1]).toMatchObject({ durMs: BEAM_HEAT_PULSE_FADE_MS, id: 3 });
+      // Subtle upward volume scaling across heat stages
+      expect(volumeCalls[2]!.volume).toBeGreaterThan(volumeCalls[1]!.volume);
+
+      // Non-increasing heat (3 -> 3, 3 -> 2, 2 -> 0) after prior one-shot finished must NOT play
+      playingIds.delete(3);
+      const playsBeforeNonInc = playIds.length;
+      const ratesBeforeNonInc = rateCalls.length;
+      mgr.updateBeamFocusHeat(3);
+      mgr.updateBeamFocusHeat(2);
+      mgr.updateBeamFocusHeat(0);
+      expect(playIds).toHaveLength(playsBeforeNonInc);
+      expect(rateCalls).toHaveLength(ratesBeforeNonInc);
+
+      // Stage 0 -> 1 when activeBeamSoundId is null (prior one-shot gone): triggers 1.02x pulse
+      mgr.updateBeamFocusHeat(1);
+      expect(playIds).toHaveLength(playsBeforeNonInc + 1);
+      expect(rateCalls[rateCalls.length - 1]).toEqual({ rate: 1.02, id: 4 });
+      playingIds.delete(4);
+      mgr.updateBeamFocusHeat(0);
+
+      // Muted: upward transitions 0 -> 1 -> 2 -> 3 must NOT play or modulate
+      mgr.setMuted(true);
+      const playsWhileMuted = playIds.length;
+      const ratesWhileMuted = rateCalls.length;
+      mgr.updateBeamFocusHeat(1);
+      mgr.updateBeamFocusHeat(2);
+      mgr.updateBeamFocusHeat(3);
+      expect(playIds).toHaveLength(playsWhileMuted);
+      expect(rateCalls).toHaveLength(ratesWhileMuted);
+      mgr.updateBeamFocusHeat(0);
+      mgr.setMuted(false);
+
+      // Paused: upward transitions 0 -> 1 -> 2 -> 3 must NOT play or modulate
+      mgr.setPaused(true);
+      const playsWhilePaused = playIds.length;
+      const ratesWhilePaused = rateCalls.length;
+      mgr.updateBeamFocusHeat(1);
+      mgr.updateBeamFocusHeat(2);
+      mgr.updateBeamFocusHeat(3);
+      expect(playIds).toHaveLength(playsWhilePaused);
+      expect(rateCalls).toHaveLength(ratesWhilePaused);
+      mgr.setPaused(false);
+    } finally {
+      mgr.setMuted(false);
+      mgr.setPaused(false);
+      vi.unstubAllGlobals();
+    }
   });
 });

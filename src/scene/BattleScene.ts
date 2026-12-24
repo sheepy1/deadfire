@@ -36,8 +36,6 @@ import {
 } from './atlasManifest';
 import {
   DAMAGE_STYLE_MAP,
-  DAMAGE_TEXT_BOSS_SAFE_MIN_Y,
-  DAMAGE_TEXT_SAFE_MIN_Y,
   DamageTextAggregator,
   clampDamageTextSpawnY,
   type DamagePopup,
@@ -110,6 +108,7 @@ export const CYCLONE_MAX_LEAN_RAD = (10 * Math.PI) / 180;
 export const DRONE_SHADOW_OFFSET_Y = 42;
 export const CAR_BRAKE_SLAM_SCALE_Y = 0.92;
 export const CAR_PLOW_VIBRATION_PX = 1.2;
+export const CAR_RETREAT_FADE_SEC = 0.45;
 export const BEAM_ACQUIRE_VISUAL_SEC = 0.08;
 export const BEAM_END_BURST_VISUAL_SEC = 0.1;
 
@@ -722,7 +721,7 @@ export class BattleScene {
   private readonly beamEndBurstTriggered = new Set<number>();
   private readonly seenBeamIds = new Set<number>();
   private readonly vehiclePhaseMap = new Map<number, VehiclePhase>();
-  private readonly vehicleRetreatMsMap = new Map<number, number>();
+  private readonly vehicleRetreatStartSecMap = new Map<number, number>();
   private readonly seenVehicleIds = new Set<number>();
   private heroFireLightMs = 0;
   private muzzleFlashMs = 0;
@@ -1288,7 +1287,7 @@ export class BattleScene {
     this.syncHeroAndCorePet(snapshot, dtMs);
     this.syncEnemies(snapshot.enemies, dtMs);
     this.syncProjectiles(snapshot.projectiles, dtMs);
-    this.syncHazards(snapshot.hazards, dtMs, dtSec);
+    this.syncHazards(snapshot.hazards, dtMs, dtSec, snapshot.elapsedSec);
     this.hideUnusedWarningRings();
     this.syncFocusReticle(snapshot, dtSec);
 
@@ -1334,7 +1333,7 @@ export class BattleScene {
     this.beamEndBurstTriggered.clear();
     this.seenBeamIds.clear();
     this.vehiclePhaseMap.clear();
-    this.vehicleRetreatMsMap.clear();
+    this.vehicleRetreatStartSecMap.clear();
     this.seenVehicleIds.clear();
     getAudioManager().updateBeamFocusHeat(0);
     this.app.canvas.removeEventListener('pointerdown', this.boundPointerDown);
@@ -2899,7 +2898,12 @@ export class BattleScene {
     }
   }
 
-  private syncHazards(hazards: readonly HazardSnapshot[], dtMs: number, dtSec: number): void {
+  private syncHazards(
+    hazards: readonly HazardSnapshot[],
+    dtMs: number,
+    dtSec: number,
+    simElapsedSec: number,
+  ): void {
     let groundIdx = 0;
     let tornadoIdx = 0;
     let frostBeaconIdx = 0;
@@ -3236,7 +3240,7 @@ export class BattleScene {
         eg.arcB.rotation = rot;
         eg.arcB.width = dist;
         eg.arcB.height = bandH * 0.72;
-        eg.arcB.scale.y *= step % 2 === 0 ? 1 : -1;
+        eg.arcB.scale.y = Math.abs(eg.arcB.scale.y) * (step % 2 === 0 ? 1 : -1);
         eg.arcB.tint = 0xffffff;
         eg.arcB.alpha = fadeAlpha * 0.78;
 
@@ -3283,7 +3287,7 @@ export class BattleScene {
             this.spawnExplosionRing(h.x, bumperY, isTank ? 74 : 54, 'ordnance');
             this.spawnBurstParticles(h.x, bumperY, 'ordnance', 10);
           } else if (vPhase === 'retreat') {
-            this.vehicleRetreatMsMap.set(h.id, 0);
+            this.vehicleRetreatStartSecMap.set(h.id, simElapsedSec);
           }
         }
 
@@ -3302,10 +3306,13 @@ export class BattleScene {
           scaleX = vehScale * 1.05;
           scaleY = vehScale * CAR_BRAKE_SLAM_SCALE_Y;
         } else if (vPhase === 'retreat') {
-          const prevRetreatMs = this.vehicleRetreatMsMap.get(h.id) ?? 0;
-          const nextRetreatMs = prevRetreatMs + dtMs;
-          this.vehicleRetreatMsMap.set(h.id, nextRetreatMs);
-          vehAlpha = Math.max(0.05, 1 - nextRetreatMs / 450);
+          let startSec = this.vehicleRetreatStartSecMap.get(h.id);
+          if (startSec === undefined || simElapsedSec < startSec) {
+            startSec = simElapsedSec;
+            this.vehicleRetreatStartSecMap.set(h.id, startSec);
+          }
+          const retreatElapsedSec = Math.max(0, simElapsedSec - startSec);
+          vehAlpha = Math.max(0, 1 - retreatElapsedSec / CAR_RETREAT_FADE_SEC);
         }
 
         pair.sprite.texture = this.tex(isTank ? 'veh_doomsday_tank' : 'veh_armored_car');
@@ -3696,7 +3703,7 @@ export class BattleScene {
     for (const id of this.vehiclePhaseMap.keys()) {
       if (!this.seenVehicleIds.has(id)) {
         this.vehiclePhaseMap.delete(id);
-        this.vehicleRetreatMsMap.delete(id);
+        this.vehicleRetreatStartSecMap.delete(id);
       }
     }
 
@@ -4984,8 +4991,6 @@ export class BattleScene {
 
   private updateDamageTexts(dtMs: number): void {
     const dtSec = dtMs / 1000;
-    const safeMinY =
-      (this.isBossActive ? DAMAGE_TEXT_BOSS_SAFE_MIN_Y : DAMAGE_TEXT_SAFE_MIN_Y) - 8;
     for (let i = 0; i < this.damageTexts.length; i++) {
       const d = this.damageTexts[i]!;
       if (!d.active) continue;
@@ -4998,7 +5003,7 @@ export class BattleScene {
       const p = 1 - d.lifeMs / d.maxLifeMs;
       const easeOut = 1 - (1 - p) * (1 - p);
       d.x += d.vx * dtSec;
-      d.text.position.set(d.x, Math.max(safeMinY, d.y - d.risePx * easeOut));
+      d.text.position.set(d.x, clampDamageTextSpawnY(d.y - d.risePx * easeOut, this.isBossActive));
 
       let scale: number;
       if (d.isPunchy) {
