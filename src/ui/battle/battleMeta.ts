@@ -78,6 +78,7 @@ export const RARITY_LABELS: Readonly<Record<CardRarity, string>> = {
   green: '战术补给',
   blue: '精良强化',
   purple: '史诗强化',
+  amber: '终极分支',
   gold: '协同进化',
 };
 

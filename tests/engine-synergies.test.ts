@@ -42,8 +42,8 @@ describe('All 24 synergies, exclusivity & endless fallback cards', () => {
         // #24 syn_elemental_chaos: 2 of 5 elemental skills with skillRank >= 3
         const skills = new Set<ActiveSkillId>(['thermobaric', 'dry_ice']);
         const picked: Record<string, number> = {
-          thermo_dmg: 2, // rank 1 + 2 = 3
-          ice_dmg: 1, // rank 1 + 1 = 2 (not enough yet!)
+          thermo_radius: 2, // rank 1 + 2 = 3
+          ice_freeze_dur: 1, // rank 1 + 1 = 2 (not enough yet!)
         };
         expect(getSkillRank('thermobaric', skills, picked)).toBe(3);
         expect(getSkillRank('dry_ice', skills, picked)).toBe(2);
@@ -149,9 +149,9 @@ describe('All 24 synergies, exclusivity & endless fallback cards', () => {
       'cyclone_size',
       'thermo_radius',
       'thermo_burn',
-      'thermo_dmg',
+      'thermo_extra',
       'beam_ray',
-      'beam_dmg',
+      'beam_dur',
       'dry_ice',
       'gun_volley',
       'gun_burst',

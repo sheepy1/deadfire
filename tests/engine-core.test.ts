@@ -555,7 +555,7 @@ describe('Deterministic 60Hz BattleEngine core rules', () => {
     });
     const frozenEngine = createBattleEngine({ mode: 'campaign', stageId: 7, seed: 707, stats: frozenStats });
     const frozenEvs = stepAndAutoPick(frozenEngine, 60 * 90, (ids) =>
-      ids.includes('ice_pierce') ? 'ice_pierce' : ids.includes('ice_dmg') ? 'ice_dmg' : ids[0],
+      ids.includes('ice_pierce') ? 'ice_pierce' : ids.includes('ice_freeze_dur') ? 'ice_freeze_dur' : ids[0],
     );
     const frozenBomberKills = frozenEvs.filter(
       (e) => e.type === 'enemy_killed' && e.kind === 'bomber' && e.wasFrozen === true,

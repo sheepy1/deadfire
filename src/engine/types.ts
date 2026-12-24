@@ -40,6 +40,10 @@ export interface CombatStats {
   executeChance: number;
   teleportChance: number;
   expBonus: number;
+  /** Main gun range bonus percentage (from weapon-only gun_range_pct gem) */
+  gunRangeBonusPct: number;
+  /** Active skill trigger zone expansion in logical units (from boots-only trigger_zone_expand, <= 110) */
+  skillTriggerExpandPx: number;
   /** Wall melee electric reflect multiplier of ATK */
   wallReflectMult: number;
   startingSkillId: ActiveSkillId | null;
@@ -84,6 +88,9 @@ export interface SkillOffer {
   maxStacks: number | null;
   parentSkillId?: ActiveSkillId;
   prereqLabels?: readonly string[];
+  tier?: 1 | 2 | 3;
+  exclusiveWithLabel?: string;
+  unlocksBranchLabel?: string;
 }
 
 export interface EnemySnapshot {
@@ -134,6 +141,14 @@ export interface ProjectileSnapshot {
   radius: number;
   fromEnemy: boolean;
   skinId?: GunSkinId;
+  /** Parabolic loft height above ground for rendering offset & scale */
+  arcHeight?: number;
+  targetX?: number;
+  targetY?: number;
+  /** 0..1 flight progress driving ground telegraph ring contraction */
+  flightProgress?: number;
+  /** Dry-ice boomerang apex hover flash marker */
+  boomerangHover?: boolean;
 }
 
 export type HazardKind =
@@ -148,7 +163,13 @@ export type HazardKind =
   | 'orbital_laser'
   | 'armored_car'
   | 'doomsday_tank'
-  | 'drone';
+  | 'drone'
+  | 'frost_beacon'
+  | 'electric_grid'
+  | 'emp_telegraph'
+  | 'arc_orb';
+
+export type VehiclePhase = 'roll_out' | 'plowing' | 'brake_slam' | 'retreat';
 
 export interface HazardSnapshot {
   id: number;
@@ -158,11 +179,19 @@ export interface HazardSnapshot {
   y: number;
   x2?: number;
   y2?: number;
+  vx?: number;
+  vy?: number;
   radius: number;
   width?: number;
   angle?: number;
   remainingSec: number;
   durationSec: number;
+  /** Beam focus heating stage (0..3) */
+  focusHeat?: 0 | 1 | 2 | 3;
+  /** Armored car / flagship tank state machine phase */
+  vehiclePhase?: VehiclePhase;
+  /** Armored car pushed-unit weight driving spark & dust density */
+  pushedCount?: number;
 }
 
 export interface ActiveSkillState {
@@ -170,6 +199,9 @@ export interface ActiveSkillState {
   rank: number;
   cooldownRemaining: number;
   cooldownTotal: number;
+  /** True when off cooldown but waiting for an enemy to cross effectiveTriggerY (e.g. armored_car) */
+  standby?: boolean;
+  effectiveTriggerY: number;
 }
 
 export interface BossHudSnapshot {
@@ -209,6 +241,9 @@ export interface BattleSnapshot {
   focusTargetX: number;
   focusTargetY: number;
   focusRemainingSec: number;
+  focusOutOfGunRange?: boolean;
+  effectiveGunTriggerY: number;
+  effectiveCarTriggerY: number | null;
   activeSkills: readonly ActiveSkillState[];
   pickedCards: Readonly<Record<string, number>>;
   synergiesTriggered: readonly SynergyId[];

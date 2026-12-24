@@ -1,6 +1,7 @@
 import {
   BASE_STATS,
   CHEST_CONFIGS,
+  COMBAT_ZONES,
   CORE_MAP,
   EQUIP_SLOT_MAP,
   EQUIP_SLOTS,
@@ -136,6 +137,8 @@ export function deriveCombatStats(profile: PlayerProfile): CombatStats {
   let executeChance = 0;
   let teleportChance = 0;
   let expBonus = 0;
+  let gunRangeBonusPct = 0;
+  let skillTriggerExpandPx = 0;
 
   const elementDmg: Record<ElementType, number> = {
     physical: 0,
@@ -243,6 +246,12 @@ export function deriveCombatStats(profile: PlayerProfile): CombatStats {
         case 'exp_bonus':
           expBonus += v / 100;
           break;
+        case 'gun_range_pct':
+          gunRangeBonusPct += v / 100;
+          break;
+        case 'trigger_zone_expand':
+          skillTriggerExpandPx += v;
+          break;
       }
     }
   }
@@ -293,6 +302,11 @@ export function deriveCombatStats(profile: PlayerProfile): CombatStats {
     executeChance,
     teleportChance,
     expBonus,
+    gunRangeBonusPct: Math.max(0, gunRangeBonusPct),
+    skillTriggerExpandPx: Math.min(
+      COMBAT_ZONES.MAX_SKILL_TRIGGER_EXPAND_PX,
+      Math.max(0, skillTriggerExpandPx),
+    ),
     wallReflectMult: wallReflectMultiplier(profile.wallLevel),
     startingSkillId: coreDef?.startingSkillId ?? null,
     equippedSkinId,

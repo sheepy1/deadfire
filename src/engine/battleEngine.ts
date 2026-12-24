@@ -4,8 +4,12 @@ import {
   BOSS_MAP,
   BOSS_ROTATION,
   MONSTER_MAP,
+  SKILL_MECHANICS_REGISTRY,
   STAGE_MAP,
   SYNERGY_MAP,
+  computeCarTriggerY,
+  computeGunTriggerY,
+  computeSkillTriggerY,
   endlessCount,
   endlessHp,
   expNeed,
@@ -361,13 +365,34 @@ class DeterministicBattleEngine implements BattleEngine {
     return 'physical';
   }
 
+  private getSkillRankMult(skillId: ActiveSkillId): number {
+    const rank = getSkillRank(skillId, this.ownedSkills, this.pickedCards);
+    return 1 + BASE_STATS.SKILL_RANK_DAMAGE_STEP * Math.max(0, rank - 1);
+  }
+
+  private getSkillEffectiveTriggerY(skillId: ActiveSkillId): number {
+    if (skillId === 'armored_car') {
+      return computeCarTriggerY({
+        patrolStacks: this.stacks('car_patrol'),
+        hasCoreBastion: this.config.stats.equippedCoreId === 'core_bastion',
+        skillTriggerExpandPx: this.config.stats.skillTriggerExpandPx,
+      });
+    }
+    const spec = SKILL_MECHANICS_REGISTRY[skillId];
+    return computeSkillTriggerY(
+      spec.baseTriggerY,
+      spec.supportsRangeExpand ? this.config.stats.skillTriggerExpandPx : 0,
+      spec.minTriggerY,
+    );
+  }
+
   private getSkillCooldownTotal(skillId: ActiveSkillId): number {
     const def = ACTIVE_SKILL_MAP[skillId];
     let skillCdr = 0;
-    if (skillId === 'emp_strike') skillCdr = 0.2 * this.stacks('emp_cd');
-    else if (skillId === 'beam_ray') skillCdr = 0.15 * this.stacks('beam_width');
-    else if (skillId === 'armored_car') skillCdr = 0.2 * this.stacks('car_cd');
-    else if (skillId === 'drone_strike') skillCdr = 0.18 * this.stacks('drone_cd');
+    if (skillId === 'emp_strike') skillCdr = 0.18 * this.stacks('emp_cd');
+    else if (skillId === 'beam_ray') skillCdr = 0.12 * this.stacks('beam_width');
+    else if (skillId === 'armored_car') skillCdr = 0.15 * this.stacks('car_patrol');
+    else if (skillId === 'drone_strike') skillCdr = 0.16 * this.stacks('drone_cd');
     return computeEffectiveCooldown(def.baseCooldownSec, this.config.stats.cdr + skillCdr);
   }
 
@@ -1480,7 +1505,7 @@ class DeterministicBattleEngine implements BattleEngine {
     const speed = 520;
     const aim = this.computeAimPoint(BASE_STATS.TURRET_X, BASE_STATS.TURRET_Y, target, speed);
     const angle = aim.angle;
-    const mult = 1.85 * (1 + 0.55 * this.stacks('thermo_dmg'));
+    const mult = 1.95 * this.getSkillRankMult('thermobaric');
     const explodeRadius = 75 * (1 + 0.35 * this.stacks('thermo_radius'));
 
     this.projectiles.push({
@@ -1545,7 +1570,7 @@ class DeterministicBattleEngine implements BattleEngine {
       const aim = this.computeAimPoint(BASE_STATS.TURRET_X, BASE_STATS.TURRET_Y, target, speed);
       const baseAngle = aim.angle;
       const count = 1 + this.stacks('ice_extra');
-      const mult = 1.35 * (1 + 0.5 * this.stacks('ice_dmg'));
+      const mult = 1.45 * this.getSkillRankMult('dry_ice');
       const maxHits = 2 + 2 * this.stacks('ice_pierce');
       const perpX = -Math.sin(baseAngle);
       const perpY = Math.cos(baseAngle);
@@ -1602,7 +1627,7 @@ class DeterministicBattleEngine implements BattleEngine {
     if (skillId === 'emp_strike') {
       const target = this.selectTarget(true, 'closest_wall');
       if (!target) return false;
-      const mult = 2.1 * (1 + 0.55 * this.stacks('emp_dmg'));
+      const mult = 2.2 * this.getSkillRankMult('emp_strike');
       const stunDur = 0.45 + 0.25 * this.stacks('emp_shock');
       const shockDur = 4.0;
 
@@ -1735,7 +1760,7 @@ class DeterministicBattleEngine implements BattleEngine {
       const baseAngle = Math.atan2(dy, dx);
       const durationSec = 1.2 + 0.8 * this.stacks('beam_dur');
       const width = 28 * (1 + 0.45 * this.stacks('beam_width'));
-      const mult = 0.62 * (1 + 0.55 * this.stacks('beam_dmg'));
+      const mult = 0.6 * this.getSkillRankMult('beam_ray');
       const beamLen = 960;
 
       const spawnBeam = (angle: number, beamMult: number, beamWidth: number, isSub: boolean) => {
@@ -1803,7 +1828,7 @@ class DeterministicBattleEngine implements BattleEngine {
       const radius = 92 * (1 + 0.35 * this.stacks('cyclone_size'));
       const pullSpeed = 45 * (1 + 0.35 * this.stacks('cyclone_size'));
       const durationSec = 3.2 + 1.6 * this.stacks('cyclone_dur');
-      const baseMult = 0.45 * (1 + 0.5 * this.stacks('cyclone_dmg'));
+      const baseMult = 0.48 * this.getSkillRankMult('cyclone');
       const isFire = this.hasSyn('syn_fire_tornado');
       const isBlizzard = this.hasSyn('syn_blizzard_vortex');
       const kind: HazardKind = isFire
@@ -1872,7 +1897,7 @@ class DeterministicBattleEngine implements BattleEngine {
       const target = this.selectTarget(false, 'closest_wall');
       if (!target) return false;
       const fleet = 1 + this.stacks('car_fleet');
-      const mult = 2.4 * (1 + 0.6 * this.stacks('car_dmg'));
+      const mult = 1.65 * this.getSkillRankMult('armored_car');
       const baseX = target.x;
 
       for (let i = 0; i < fleet; i++) {
@@ -1958,7 +1983,7 @@ class DeterministicBattleEngine implements BattleEngine {
       if (!target) return false;
       const droneCount = 1 + this.stacks('drone_count');
       const salvo = 4 + 3 * this.stacks('drone_salvo');
-      const mult = 1.15 * (1 + 0.5 * this.stacks('drone_dmg'));
+      const mult = 1.05 * this.getSkillRankMult('drone_strike');
 
       for (let i = 0; i < droneCount; i++) {
         const startX = clamp(150 + i * 120 + this.randFloat() * 40, 60, BASE_STATS.ARENA_WIDTH - 60);
@@ -2943,7 +2968,7 @@ class DeterministicBattleEngine implements BattleEngine {
         const prevY = h.y;
         h.y += h.vy * DT;
         const halfW = h.width / 2;
-        const kb = 110 * (1 + 0.35 * this.stacks('car_cd'));
+        const kb = 110;
         const hasStun = this.stacks('car_stun') > 0;
         const hasCryoPlow = this.hasSyn('syn_cryo_plow');
         const isTank = h.kind === 'doomsday_tank';
@@ -3849,11 +3874,20 @@ class DeterministicBattleEngine implements BattleEngine {
   }
 
   getSnapshot(): BattleSnapshot {
+    const effectiveGunTriggerY = computeGunTriggerY(
+      this.stacks('gun_range'),
+      this.config.stats.gunRangeBonusPct,
+    );
+    const effectiveCarTriggerY = this.ownedSkills.has('armored_car')
+      ? this.getSkillEffectiveTriggerY('armored_car')
+      : null;
+
     const activeSkills: ActiveSkillState[] = this.activeSkillOrder.map((skillId) => ({
       skillId,
       rank: getSkillRank(skillId, this.ownedSkills, this.pickedCards),
       cooldownRemaining: this.skillCooldowns.get(skillId) ?? 0,
       cooldownTotal: this.skillCooldownTotals.get(skillId) ?? this.getSkillCooldownTotal(skillId),
+      effectiveTriggerY: this.getSkillEffectiveTriggerY(skillId),
     }));
 
     let bossActive: BossHudSnapshot | null = null;
@@ -3960,6 +3994,8 @@ class DeterministicBattleEngine implements BattleEngine {
       focusTargetX: this.focusTargetX,
       focusTargetY: this.focusTargetY,
       focusRemainingSec: this.focusRemainingSec,
+      effectiveGunTriggerY,
+      effectiveCarTriggerY,
       activeSkills,
       pickedCards: { ...this.pickedCards },
       synergiesTriggered: [...this.synergiesOrder],

@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   CHEST_CONFIGS,
+  COMBAT_ZONES,
+  DATA_SCHEMA_VERSION,
   GEM_AFFIX_MAP,
   GEM_RARITY_MAP,
   MAX_EQUIP_LEVEL,
@@ -13,6 +15,7 @@ import {
   endlessRunRewards,
   equipUnlockedSockets,
   equipUpgradeCost,
+  getEligibleAffixes,
   regularStageDrop,
   wallUpgradeCost,
   type AchievementId,
@@ -843,5 +846,106 @@ describe('C5 LocalMetaGateway end-to-end dispatch', () => {
     expect(r5.reason).toBe('core_not_unlocked');
     expect(saveMock).toHaveBeenCalledTimes(4);
     expect(savedProfile).toEqual(current);
+  });
+});
+
+describe('M6-A v0.3.1 single-slot range gem affixes & deriveCombatStats', () => {
+  it('enforces single-slot eligibility, non-T0 wash pity exclusion, and schemaVersion: 1 compatibility', () => {
+    const fresh = createInitialProfile(1000, '2026-12-24');
+    expect(fresh.schemaVersion).toBe(DATA_SCHEMA_VERSION);
+    expect(fresh.schemaVersion).toBe(1);
+
+    // gun_range_pct is strictly weapon-only & non-T0
+    expect(getEligibleAffixes('weapon', 'mythic').some((a) => a.id === 'gun_range_pct')).toBe(true);
+    expect(
+      getEligibleAffixes('weapon', 'mythic', { onlyT0: true }).some((a) => a.id === 'gun_range_pct'),
+    ).toBe(false);
+    expect(getEligibleAffixes('boots', 'mythic').some((a) => a.id === 'gun_range_pct')).toBe(false);
+    expect(getEligibleAffixes('helmet', 'mythic').some((a) => a.id === 'gun_range_pct')).toBe(false);
+
+    // trigger_zone_expand is strictly boots-only & non-T0
+    expect(getEligibleAffixes('boots', 'mythic').some((a) => a.id === 'trigger_zone_expand')).toBe(
+      true,
+    );
+    expect(
+      getEligibleAffixes('boots', 'mythic', { onlyT0: true }).some(
+        (a) => a.id === 'trigger_zone_expand',
+      ),
+    ).toBe(false);
+    expect(getEligibleAffixes('weapon', 'mythic').some((a) => a.id === 'trigger_zone_expand')).toBe(
+      false,
+    );
+    expect(
+      getEligibleAffixes('greaves', 'mythic').some((a) => a.id === 'trigger_zone_expand'),
+    ).toBe(false);
+  });
+
+  it('derives gunRangeBonusPct and skillTriggerExpandPx (clamped <= 110) and enforces slot/duplicate rules', () => {
+    const base = createInitialProfile(1000, '2026-12-24');
+    const gunRangeGem = makeGem({
+      uid: 'gr_1',
+      slot: 'weapon',
+      rarity: 'legendary',
+      affixId: 'gun_range_pct',
+      value: 19,
+    });
+    const gunRangeDup = makeGem({
+      uid: 'gr_2',
+      slot: 'weapon',
+      rarity: 'mythic',
+      affixId: 'gun_range_pct',
+      value: 25,
+    });
+    const bootsExpandGem = makeGem({
+      uid: 'tz_1',
+      slot: 'boots',
+      rarity: 'mythic',
+      affixId: 'trigger_zone_expand',
+      value: 110,
+    });
+    const overCappedBootsGem = makeGem({
+      uid: 'tz_over',
+      slot: 'boots',
+      rarity: 'mythic',
+      affixId: 'trigger_zone_expand',
+      value: 250,
+    });
+
+    const p: PlayerProfile = {
+      ...base,
+      gems: [gunRangeGem, gunRangeDup, bootsExpandGem, overCappedBootsGem],
+    };
+
+    // Wrong slot equip is rejected
+    expect(equipGem(p, 'boots', 0, 'gr_1', 1100)).toMatchObject({
+      ok: false,
+      reason: 'slot_mismatch',
+    });
+    expect(equipGem(p, 'weapon', 0, 'tz_1', 1100)).toMatchObject({
+      ok: false,
+      reason: 'slot_mismatch',
+    });
+
+    const r1 = equipGem(p, 'weapon', 0, 'gr_1', 1200);
+    expect(r1.ok).toBe(true);
+    // Duplicate gun_range_pct in another weapon socket rejected
+    expect(equipGem(r1.profile, 'weapon', 1, 'gr_2', 1250)).toMatchObject({
+      ok: false,
+      reason: 'duplicate_affix_in_slot',
+    });
+
+    const r2 = equipGem(r1.profile, 'boots', 0, 'tz_1', 1300);
+    expect(r2.ok).toBe(true);
+
+    const stats = deriveCombatStats(r2.profile);
+    expect(stats.gunRangeBonusPct).toBeCloseTo(0.19, 6);
+    expect(stats.skillTriggerExpandPx).toBe(110);
+
+    // Defensive cap: even if corrupted/synthetic gem value > 110, deriveCombatStats clamps <= 110
+    const r3 = equipGem(r2.profile, 'boots', 0, 'tz_over', 1400);
+    expect(r3.ok).toBe(true);
+    expect(deriveCombatStats(r3.profile).skillTriggerExpandPx).toBe(
+      COMBAT_ZONES.MAX_SKILL_TRIGGER_EXPAND_PX,
+    );
   });
 });

@@ -57,6 +57,26 @@ export type ActiveSkillId =
   | 'armored_car'
   | 'drone_strike';
 
+export type ReservedV04SkillId = 'fuel_bomb' | 'frost_beacon' | 'arc_orb';
+
+export type TargetMode =
+  | 'closest_wall'
+  | 'farthest_threat'
+  | 'densest_cluster'
+  | 'highest_hp'
+  | 'anti_air_priority'
+  | 'breach_defense';
+
+export type SkillPhysicsModel =
+  | 'projectile'
+  | 'instant_strike'
+  | 'beam_track'
+  | 'orbital_vortex'
+  | 'heavy_plow'
+  | 'orbit_drone'
+  | 'ground_zone'
+  | 'bounce_orb';
+
 export type GunUpgradeId =
   | 'gun_dmg'
   | 'gun_volley'
@@ -65,37 +85,61 @@ export type GunUpgradeId =
   | 'gun_split'
   | 'gun_ricochet'
   | 'gun_explode'
-  | 'gun_crit';
+  | 'gun_crit'
+  | 'gun_range';
 
 export type SkillUpgradeId =
-  | 'thermo_dmg'
+  // thermobaric (3 T2 + 2 T3)
   | 'thermo_radius'
   | 'thermo_burn'
   | 'thermo_extra'
-  | 'ice_dmg'
-  | 'ice_extra'
+  | 'thermo_branch_fuel'
+  | 'thermo_branch_cluster'
+  // dry_ice (3 T2 + 2 T3)
   | 'ice_pierce'
   | 'ice_freeze_dur'
-  | 'emp_dmg'
+  | 'ice_extra'
+  | 'ice_branch_boomerang'
+  | 'ice_branch_beacon'
+  // emp_strike (3 T2 + 2 T3)
   | 'emp_chain'
-  | 'emp_cd'
   | 'emp_shock'
-  | 'beam_dmg'
+  | 'emp_cd'
+  | 'emp_branch_orb'
+  | 'emp_branch_matrix'
+  // beam_ray (3 T2 + 2 T3)
   | 'beam_dur'
   | 'beam_width'
   | 'beam_extra'
-  | 'cyclone_dmg'
+  | 'beam_branch_focus'
+  | 'beam_branch_sweep'
+  // cyclone (3 T2 + 2 T3)
   | 'cyclone_size'
   | 'cyclone_dur'
   | 'cyclone_extra'
-  | 'car_dmg'
+  | 'cyclone_branch_vortex'
+  | 'cyclone_branch_blade'
+  // armored_car (3 T2 + 2 T3)
   | 'car_fleet'
-  | 'car_cd'
   | 'car_stun'
-  | 'drone_dmg'
+  | 'car_patrol'
+  | 'car_branch_dozer'
+  | 'car_branch_gunner'
+  // drone_strike (3 T2 + 2 T3)
   | 'drone_salvo'
+  | 'drone_count'
   | 'drone_cd'
-  | 'drone_count';
+  | 'drone_branch_bomber'
+  | 'drone_branch_hunter';
+
+export type SkillBranchExclusiveGroup =
+  | 'thermobaric_branch'
+  | 'dry_ice_branch'
+  | 'emp_strike_branch'
+  | 'beam_ray_branch'
+  | 'cyclone_branch'
+  | 'armored_car_branch'
+  | 'drone_strike_branch';
 
 export type SynergyId =
   | 'syn_spread_fire'
@@ -132,7 +176,7 @@ export type CardId =
   | SynergyId
   | FallbackCardId;
 
-export type CardRarity = 'green' | 'blue' | 'purple' | 'gold';
+export type CardRarity = 'green' | 'blue' | 'purple' | 'amber' | 'gold';
 
 export type MonsterId =
   | 'walker'
@@ -187,7 +231,9 @@ export type GemAffixId =
   | 'debuff_dmg'
   | 'execute_chance'
   | 'teleport_chance'
-  | 'exp_bonus';
+  | 'exp_bonus'
+  | 'gun_range_pct'
+  | 'trigger_zone_expand';
 
 export type AchievementId =
   | 'first_clear'

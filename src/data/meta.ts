@@ -9,6 +9,7 @@ import {
   type GemRarity,
   type GunSkinId,
 } from './types';
+import { COMBAT_ZONES } from './zones';
 
 export const MAX_EQUIP_LEVEL = 50;
 export const MAX_WALL_LEVEL = 30;
@@ -373,6 +374,24 @@ export const GEM_AFFIXES: readonly GemAffixDef[] = [
     values: { common: 6, rare: 12, epic: 20, legendary: 30, mythic: 45 },
     description: '局内经验获取速率提升',
   },
+  {
+    id: 'gun_range_pct',
+    label: '步枪射程',
+    slots: ['weapon'],
+    isT0: false,
+    unit: 'percent',
+    values: { common: 6, rare: 10, epic: 14, legendary: 19, mythic: 25 },
+    description: '步枪射程延伸',
+  },
+  {
+    id: 'trigger_zone_expand',
+    label: '警戒拓展',
+    slots: ['boots'],
+    isT0: false,
+    unit: 'flat',
+    values: { common: 20, rare: 35, epic: 55, legendary: 80, mythic: 110 },
+    description: '技能警戒与出击距离向外拓展',
+  },
 ];
 
 export const GEM_AFFIX_MAP: Readonly<Record<GemAffixId, GemAffixDef>> = Object.fromEntries(
@@ -429,8 +448,20 @@ export interface CoreDef {
   name: string;
   unlockStage: number;
   startingSkillId: ActiveSkillId;
+  /** Draw weight multiplier for this core's skill T2/T3 cards (1.45 per 03 §5.2) */
+  affinityWeightMult: number;
   elementBonus?: { element: ElementType; pct: number };
   wallHpPctBonus?: number;
+  /** core_thermo: parabolic flight duration multiplier (0.85) */
+  thermoFlightTimeMult?: number;
+  /** core_cryo: extra dry_ice max range (+60) */
+  dryIceRangeBonusPx?: number;
+  /** core_emp: reduced emp_strike telegraph duration (0.12s) */
+  empTelegraphSec?: number;
+  /** core_bastion: earlier armored_car alert line (+40) */
+  carTriggerBonusPx?: number;
+  /** core_bastion: extra armored_car plowing damage (+15%) */
+  carPlowDmgBonusPct?: number;
   accentColor: string;
   description: string;
 }
@@ -441,36 +472,45 @@ export const CORES: readonly CoreDef[] = [
     name: '温压烈焰核',
     unlockStage: 3,
     startingSkillId: 'thermobaric',
+    affinityWeightMult: COMBAT_ZONES.CORE_AFFINITY_WEIGHT_MULT,
     elementBonus: { element: 'fire', pct: 0.12 },
+    thermoFlightTimeMult: 0.85,
     accentColor: '#ff6b2b',
-    description: '开局自带 1 级「温压弹」，火元素伤害 +12%',
+    description: '开局自带温压弹，火系伤害提升，更易抽到温压强化且落弹更快',
   },
   {
     id: 'core_cryo',
     name: '极寒液氮核',
     unlockStage: 8,
     startingSkillId: 'dry_ice',
+    affinityWeightMult: COMBAT_ZONES.CORE_AFFINITY_WEIGHT_MULT,
     elementBonus: { element: 'ice', pct: 0.12 },
+    dryIceRangeBonusPx: 60,
     accentColor: '#38bdf8',
-    description: '开局自带 1 级「干冰弹」，冰元素伤害 +12%',
+    description: '开局自带干冰弹，冰系伤害提升，更易抽到干冰强化且冰锥飞得更远',
   },
   {
     id: 'core_emp',
     name: '雷霆脉冲核',
     unlockStage: 13,
     startingSkillId: 'emp_strike',
+    affinityWeightMult: COMBAT_ZONES.CORE_AFFINITY_WEIGHT_MULT,
     elementBonus: { element: 'electric', pct: 0.12 },
+    empTelegraphSec: 0.12,
     accentColor: '#a855f7',
-    description: '开局自带 1 级「电磁穿刺」，电元素伤害 +12%',
+    description: '开局自带电磁穿刺，电系伤害提升，更易抽到电磁强化且落雷更快',
   },
   {
     id: 'core_bastion',
     name: '堡垒护盾核',
     unlockStage: 18,
     startingSkillId: 'armored_car',
+    affinityWeightMult: COMBAT_ZONES.CORE_AFFINITY_WEIGHT_MULT,
     wallHpPctBonus: 0.2,
+    carTriggerBonusPx: COMBAT_ZONES.CORE_BASTION_TRIGGER_BONUS_PX,
+    carPlowDmgBonusPct: 0.15,
     accentColor: '#facc15',
-    description: '开局自带 1 级「重装装甲车」，防线血量 +20%',
+    description: '开局自带重装装甲车，防线血量提升，更易抽到战车强化且更早出击威力更强',
   },
 ];
 
