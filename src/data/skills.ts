@@ -79,7 +79,7 @@ export const GUN_UPGRADES: readonly GunUpgradeDef[] = [
     name: '齐射增幅',
     rarity: 'purple',
     maxStacks: 2,
-    description: '主武器齐射子弹 +1 排（轻微扇形散射，单发伤害 -10%）',
+    description: '主武器齐射弹道 +1（并排齐射火力，单发伤害 -10%）',
   },
   {
     id: 'gun_burst',

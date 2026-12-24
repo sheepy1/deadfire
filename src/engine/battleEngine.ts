@@ -1355,13 +1355,45 @@ class DeterministicBattleEngine implements BattleEngine {
 
   // ==================== MAIN WEAPON & SKILLS ====================
 
+  private computeAimPoint(
+    originX: number,
+    originY: number,
+    target: EnemyInternal,
+    projectileSpeed: number,
+  ): { x: number; y: number; angle: number } {
+    const tx = target.x;
+    let ty = target.y;
+    if (
+      projectileSpeed > 0 &&
+      target.vy > 0 &&
+      target.freezeRemaining <= 0 &&
+      target.stunRemaining <= 0
+    ) {
+      const stopY = target.isRanged
+        ? BASE_STATS.SPITTER_STOP_Y
+        : BASE_STATS.WALL_Y - target.radius;
+      if (target.y < stopY) {
+        const dx0 = tx - originX;
+        const t0 = Math.hypot(dx0, target.y - originY) / projectileSpeed;
+        const predY1 = Math.min(stopY, target.y + target.vy * t0);
+        const t1 = Math.hypot(dx0, predY1 - originY) / projectileSpeed;
+        ty = Math.min(stopY, target.y + target.vy * t1);
+      }
+    }
+    return { x: tx, y: ty, angle: Math.atan2(ty - originY, tx - originX) };
+  }
+
   private fireGunVolley(isBarrage: boolean): void {
     const target = this.selectTarget(true, 'closest_wall');
     if (!target) return;
 
-    const dx = target.x - BASE_STATS.TURRET_X;
-    const dy = target.y - BASE_STATS.TURRET_Y;
-    const baseAngle = Math.atan2(dy, dx);
+    const aim = this.computeAimPoint(
+      BASE_STATS.TURRET_X,
+      BASE_STATS.TURRET_Y,
+      target,
+      BASE_STATS.GUN_BULLET_SPEED,
+    );
+    const baseAngle = aim.angle;
     this.turretAngle = baseAngle;
 
     const gunElement = this.getGunElement();
@@ -1378,7 +1410,6 @@ class DeterministicBattleEngine implements BattleEngine {
     const count = isBarrage
       ? 5
       : 1 + this.config.stats.gunStartVolley + this.stacks('gun_volley');
-    const spreadRad = (6 * Math.PI) / 180;
     const mult = isBarrage ? gunMult * 0.85 : gunMult;
 
     const gunCritRateBonus = this.stacks('gun_crit') * 0.15;
@@ -1387,17 +1418,27 @@ class DeterministicBattleEngine implements BattleEngine {
     const canSplit = this.stacks('gun_split') > 0;
     const canExplode = this.stacks('gun_explode') > 0 || this.hasSyn('syn_spread_fire');
 
+    // Parallel-lane volley perpendicular to aim line so even counts (2, 4) never straddle and miss targets.
+    // Barrage (odd count = 5) adds a subtle 1.0 deg outer sweep while keeping inner lanes locked on target.
+    const perpX = -Math.sin(baseAngle);
+    const perpY = Math.cos(baseAngle);
+    const laneSpacing = isBarrage ? 10 : 14;
+    const barrageSpreadRad = isBarrage ? (1.0 * Math.PI) / 180 : 0;
+
     for (let i = 0; i < count; i++) {
-      const offset = (i - (count - 1) / 2) * spreadRad;
-      const angle = baseAngle + offset;
+      const slot = i - (count - 1) / 2;
+      const latOffset = slot * laneSpacing;
+      const angle = baseAngle + slot * barrageSpreadRad;
+      const sx = BASE_STATS.TURRET_X + perpX * latOffset;
+      const sy = BASE_STATS.TURRET_Y + perpY * latOffset;
       this.projectiles.push({
         id: this.nextEntityId++,
         kind: 'bullet',
         element: gunElement,
-        x: BASE_STATS.TURRET_X,
-        y: BASE_STATS.TURRET_Y,
-        prevX: BASE_STATS.TURRET_X,
-        prevY: BASE_STATS.TURRET_Y,
+        x: sx,
+        y: sy,
+        prevX: sx,
+        prevY: sy,
         vx: Math.cos(angle) * BASE_STATS.GUN_BULLET_SPEED,
         vy: Math.sin(angle) * BASE_STATS.GUN_BULLET_SPEED,
         angle,
@@ -1436,10 +1477,9 @@ class DeterministicBattleEngine implements BattleEngine {
   private fireThermobaricRocket(): void {
     const target = this.selectTarget(true, 'closest_wall');
     if (!target) return;
-    const dx = target.x - BASE_STATS.TURRET_X;
-    const dy = target.y - BASE_STATS.TURRET_Y;
-    const angle = Math.atan2(dy, dx);
     const speed = 520;
+    const aim = this.computeAimPoint(BASE_STATS.TURRET_X, BASE_STATS.TURRET_Y, target, speed);
+    const angle = aim.angle;
     const mult = 1.85 * (1 + 0.55 * this.stacks('thermo_dmg'));
     const explodeRadius = 75 * (1 + 0.35 * this.stacks('thermo_radius'));
 
@@ -1469,8 +1509,8 @@ class DeterministicBattleEngine implements BattleEngine {
       isGunBullet: false,
       gunCritRateBonus: 0,
       gunCritDmgBonus: 0,
-      targetX: target.x,
-      targetY: target.y,
+      targetX: aim.x,
+      targetY: aim.y,
       wallDmg: 0,
       ttl: 2.5,
       dead: false,
@@ -1501,28 +1541,31 @@ class DeterministicBattleEngine implements BattleEngine {
     if (skillId === 'dry_ice') {
       const target = this.selectTarget(true, 'closest_wall');
       if (!target) return false;
-      const dx = target.x - BASE_STATS.TURRET_X;
-      const dy = target.y - BASE_STATS.TURRET_Y;
-      const baseAngle = Math.atan2(dy, dx);
+      const speed = 720;
+      const aim = this.computeAimPoint(BASE_STATS.TURRET_X, BASE_STATS.TURRET_Y, target, speed);
+      const baseAngle = aim.angle;
       const count = 1 + this.stacks('ice_extra');
       const mult = 1.35 * (1 + 0.5 * this.stacks('ice_dmg'));
       const maxHits = 2 + 2 * this.stacks('ice_pierce');
-      const spreadRad = (7 * Math.PI) / 180;
-      const speed = 720;
+      const perpX = -Math.sin(baseAngle);
+      const perpY = Math.cos(baseAngle);
+      const laneSpacing = 16;
 
       for (let i = 0; i < count; i++) {
-        const angle = baseAngle + (i - (count - 1) / 2) * spreadRad;
+        const latOffset = (i - (count - 1) / 2) * laneSpacing;
+        const sx = BASE_STATS.TURRET_X + perpX * latOffset;
+        const sy = BASE_STATS.TURRET_Y + perpY * latOffset;
         this.projectiles.push({
           id: this.nextEntityId++,
           kind: 'dry_ice',
           element: 'ice',
-          x: BASE_STATS.TURRET_X,
-          y: BASE_STATS.TURRET_Y,
-          prevX: BASE_STATS.TURRET_X,
-          prevY: BASE_STATS.TURRET_Y,
-          vx: Math.cos(angle) * speed,
-          vy: Math.sin(angle) * speed,
-          angle,
+          x: sx,
+          y: sy,
+          prevX: sx,
+          prevY: sy,
+          vx: Math.cos(baseAngle) * speed,
+          vy: Math.sin(baseAngle) * speed,
+          angle: baseAngle,
           radius: 8,
           fromEnemy: false,
           source: 'dry_ice',
@@ -1549,8 +1592,8 @@ class DeterministicBattleEngine implements BattleEngine {
         skillId: 'dry_ice',
         x: BASE_STATS.TURRET_X,
         y: BASE_STATS.TURRET_Y,
-        targetX: target.x,
-        targetY: target.y,
+        targetX: aim.x,
+        targetY: aim.y,
         synergyVariant: this.hasSyn('syn_ice_shatter') ? 'syn_ice_shatter' : undefined,
       });
       return true;

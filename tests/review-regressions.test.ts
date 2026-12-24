@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { createInitialProfile, mergeProfiles, type PlayerProfile } from '../src/meta';
+import { createBattleEngine, type CombatStats } from '../src/engine';
+import { createInitialProfile, deriveCombatStats, mergeProfiles, type PlayerProfile } from '../src/meta';
 import { MenvSaveProfileStore } from '../src/platform/store';
 import { DamageTextAggregator } from '../src/scene/damageAggregator';
 import { resolveDamageSource } from '../src/ui/battle/battleMeta';
@@ -113,5 +114,88 @@ describe('Whole-repo review regression suite (P0/P1/P2 fixes)', () => {
     const merged = mergeProfiles(newer, older, 'same_account');
     const filled = merged.equipment.weapon.sockets.filter(Boolean);
     expect(filled).toEqual(['g1']);
+  });
+
+  it('Volley aiming: 2-bullet parallel volley shares identical angle and BOTH bullets hit a distant single enemy', () => {
+    const base: CombatStats = deriveCombatStats(createInitialProfile(1700000000000, '2026-12-24'));
+    const engine = createBattleEngine({
+      mode: 'campaign',
+      stageId: 2,
+      seed: 101,
+      stats: { ...base, atk: 5, gunStartVolley: 1 }, // low ATK so target survives first bullet to receive second bullet too
+    });
+
+    // Step until the first enemy enters long-range viewport and first 2-bullet volley fires
+    let firedVolley = false;
+    let firstEnemyId = -1;
+    let hitsOnFirstEnemy = 0;
+
+    for (let t = 0; t < 180; t++) {
+      const evs = engine.step();
+      const snap = engine.getSnapshot();
+      if (!firedVolley && snap.projectiles.length >= 2) {
+        const bullets = snap.projectiles.filter((p) => p.kind === 'bullet');
+        if (bullets.length === 2) {
+          firedVolley = true;
+          // Both bullets must fly strictly parallel (identical angle, separated laterally)
+          expect(bullets[0].angle).toBeCloseTo(bullets[1].angle, 6);
+          const sep = Math.hypot(bullets[0].x - bullets[1].x, bullets[0].y - bullets[1].y);
+          expect(sep).toBeCloseTo(14, 1);
+          firstEnemyId = snap.enemies[0]?.id ?? -1;
+        }
+      }
+      if (firstEnemyId !== -1) {
+        for (const ev of evs) {
+          if (ev.type === 'enemy_hit' && ev.source === 'gun' && ev.enemyId === firstEnemyId) {
+            hitsOnFirstEnemy += 1;
+          }
+        }
+        if (hitsOnFirstEnemy >= 2) break;
+      }
+    }
+
+    expect(firedVolley).toBe(true);
+    expect(firstEnemyId).toBeGreaterThan(0);
+    // Previously ±3 deg fan missed both bullets at long range (0 hits); parallel volley lands both!
+    expect(hitsOnFirstEnemy).toBeGreaterThanOrEqual(2);
+  });
+
+  it('Armored car: moves straight upward with strictly constant X and zero lateral drift', () => {
+    const base: CombatStats = deriveCombatStats(createInitialProfile(1700000000000, '2026-12-24'));
+    const engine = createBattleEngine({
+      mode: 'campaign',
+      stageId: 1,
+      seed: 202,
+      stats: { ...base, startingSkillId: 'armored_car' },
+    });
+
+    let trackedCarId = -1;
+    let initialX = 0;
+    let prevY = Infinity;
+    let samples = 0;
+
+    for (let t = 0; t < 240; t++) {
+      engine.step();
+      const snap = engine.getSnapshot();
+      const car = snap.hazards.find((h) => h.kind === 'armored_car');
+      if (car) {
+        if (trackedCarId === -1) {
+          trackedCarId = car.id;
+          initialX = car.x;
+        }
+        if (car.id === trackedCarId) {
+          expect(car.x).toBe(initialX);
+          expect(car.y).toBeLessThan(prevY);
+          expect(car.angle).toBeCloseTo(-Math.PI / 2, 6);
+          prevY = car.y;
+          samples += 1;
+        }
+      } else if (trackedCarId !== -1) {
+        break;
+      }
+    }
+
+    expect(trackedCarId).toBeGreaterThan(0);
+    expect(samples).toBeGreaterThanOrEqual(30);
   });
 });

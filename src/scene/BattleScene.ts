@@ -2486,8 +2486,8 @@ export class BattleScene {
         const isTank = h.kind === 'doomsday_tank';
         pair.sprite.texture = this.tex(isTank ? 'veh_doomsday_tank' : 'veh_armored_car');
         pair.sprite.visible = true;
-        const rumble = Math.sin(this.clockMs * 0.04 + h.id) * 1.5;
-        pair.sprite.position.set(h.x + rumble, h.y);
+        // Lock strictly to h.x (zero lateral wobble) so heavy vehicles charge on a crisp straight rail
+        pair.sprite.position.set(h.x, h.y);
         pair.sprite.zIndex = h.y;
         const vehScale = isTank ? 0.78 : 0.68;
         pair.sprite.scale.set(vehScale);
@@ -2498,6 +2498,34 @@ export class BattleScene {
         pair.shadow.width = isTank ? 116 : 92;
         pair.shadow.height = isTank ? 58 : 46;
         pair.shadow.alpha = 0.62;
+
+        // Symmetric rear tire dust trail emphasizing straight high-speed momentum
+        if (dtMs > 0 && ((this.renderSeq + h.id) & 1) === 0) {
+          const wheelHalf = isTank ? 24 : 18;
+          const rearY = h.y + (isTank ? 42 : 34);
+          for (const side of [-1, 1]) {
+            const p = this.acquireParticle();
+            if (!p) break;
+            p.sprite.texture = this.tex('fx_particle_smoke');
+            p.sprite.tint = 0x94a3b8;
+            p.sprite.blendMode = 'normal';
+            p.sprite.position.set(h.x + side * wheelHalf, rearY);
+            p.sprite.rotation = this.rand() * Math.PI * 2;
+            p.sprite.visible = true;
+            p.sprite.alpha = 0.34;
+            p.baseAlpha = 0.34;
+            p.vx = side * (6 + this.rand() * 8);
+            p.vy = 28 + this.rand() * 24;
+            p.gravity = 0;
+            p.drag = 0.92;
+            p.vRot = (this.rand() - 0.5) * 3;
+            p.startScale = isTank ? 0.28 : 0.22;
+            p.endScale = isTank ? 0.62 : 0.48;
+            p.lifeMs = 240 + this.rand() * 90;
+            p.maxLifeMs = p.lifeMs;
+            p.sprite.scale.set(p.startScale);
+          }
+        }
       } else if (h.kind === 'drone') {
         if (droneIdx >= this.dronePool.length) {
           const sp = new Sprite(this.tex(DRONE_FRAMES[0]));
