@@ -1,0 +1,222 @@
+import {
+  ACTIVE_SKILL_MAP,
+  FALLBACK_CARD_MAP,
+  GUN_UPGRADE_MAP,
+  SKILL_UPGRADE_MAP,
+  SYNERGY_MAP,
+  type ActiveSkillId,
+  type CardId,
+  type CardRarity,
+  type ElementType,
+  type FallbackCardId,
+  type GunUpgradeId,
+  type SkillUpgradeId,
+  type SynergyId,
+} from '../../data';
+
+export interface ElementVisual {
+  label: string;
+  color: string;
+  bg: string;
+  border: string;
+  glyph: string;
+}
+
+export const ELEMENT_VISUALS: Readonly<Record<ElementType, ElementVisual>> = {
+  fire: {
+    label: '烈焰',
+    color: '#ff6b2b',
+    bg: 'rgba(255, 107, 43, 0.16)',
+    border: 'rgba(255, 107, 43, 0.5)',
+    glyph: '🔥',
+  },
+  ice: {
+    label: '极寒',
+    color: '#38bdf8',
+    bg: 'rgba(56, 189, 248, 0.16)',
+    border: 'rgba(56, 189, 248, 0.5)',
+    glyph: '❄',
+  },
+  electric: {
+    label: '雷霆',
+    color: '#a855f7',
+    bg: 'rgba(168, 85, 247, 0.16)',
+    border: 'rgba(168, 85, 247, 0.5)',
+    glyph: '⚡',
+  },
+  energy: {
+    label: '高能',
+    color: '#ec4899',
+    bg: 'rgba(236, 72, 153, 0.16)',
+    border: 'rgba(236, 72, 153, 0.5)',
+    glyph: '✦',
+  },
+  wind: {
+    label: '疾风',
+    color: '#2dd4bf',
+    bg: 'rgba(45, 212, 191, 0.16)',
+    border: 'rgba(45, 212, 191, 0.5)',
+    glyph: '🌀',
+  },
+  physical: {
+    label: '物理',
+    color: '#cbd5e1',
+    bg: 'rgba(203, 213, 225, 0.14)',
+    border: 'rgba(203, 213, 225, 0.42)',
+    glyph: '◈',
+  },
+  ordnance: {
+    label: '军械',
+    color: '#f59e0b',
+    bg: 'rgba(245, 158, 11, 0.16)',
+    border: 'rgba(245, 158, 11, 0.5)',
+    glyph: '❖',
+  },
+};
+
+export const RARITY_LABELS: Readonly<Record<CardRarity, string>> = {
+  green: '战术补给',
+  blue: '精良强化',
+  purple: '史诗强化',
+  gold: '协同进化',
+};
+
+export function formatCompact(value: number): string {
+  const n = Math.max(0, Math.round(value));
+  if (n >= 100_000_000) return `${(n / 100_000_000).toFixed(2)}亿`;
+  if (n >= 10_000) return `${(n / 10_000).toFixed(1)}万`;
+  return n.toLocaleString('en-US');
+}
+
+export function formatDuration(seconds: number): string {
+  const total = Math.max(0, Math.floor(seconds));
+  const mins = Math.floor(total / 60);
+  const secs = total % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+export interface CardSummaryInfo {
+  id: string;
+  name: string;
+  rarity: CardRarity;
+  element?: ElementType;
+  categoryLabel: string;
+  sortOrder: number;
+}
+
+export function resolveCardInfo(cardId: string): CardSummaryInfo {
+  const syn = SYNERGY_MAP[cardId as SynergyId];
+  if (syn) {
+    return {
+      id: cardId,
+      name: syn.name,
+      rarity: 'gold',
+      element: syn.element,
+      categoryLabel: '协同',
+      sortOrder: 0,
+    };
+  }
+  const active = ACTIVE_SKILL_MAP[cardId as ActiveSkillId];
+  if (active) {
+    return {
+      id: cardId,
+      name: active.name,
+      rarity: 'purple',
+      element: active.element,
+      categoryLabel: '技能',
+      sortOrder: 1,
+    };
+  }
+  const gun = GUN_UPGRADE_MAP[cardId as GunUpgradeId];
+  if (gun) {
+    return {
+      id: cardId,
+      name: gun.name,
+      rarity: gun.rarity,
+      element: 'physical',
+      categoryLabel: '步枪',
+      sortOrder: 2,
+    };
+  }
+  const skillUp = SKILL_UPGRADE_MAP[cardId as SkillUpgradeId];
+  if (skillUp) {
+    const parent = ACTIVE_SKILL_MAP[skillUp.skillId];
+    return {
+      id: cardId,
+      name: skillUp.name,
+      rarity: skillUp.rarity,
+      element: parent?.element,
+      categoryLabel: parent?.name ?? '强化',
+      sortOrder: 3,
+    };
+  }
+  const fb = FALLBACK_CARD_MAP[cardId as FallbackCardId];
+  if (fb) {
+    return {
+      id: cardId,
+      name: fb.name,
+      rarity: fb.rarity,
+      categoryLabel: '补给',
+      sortOrder: 4,
+    };
+  }
+  return {
+    id: cardId,
+    name: cardId,
+    rarity: 'blue',
+    categoryLabel: '强化',
+    sortOrder: 5,
+  };
+}
+
+export interface DamageSourceInfo {
+  key: string;
+  label: string;
+  color: string;
+  glyph: string;
+}
+
+export function resolveDamageSource(sourceKey: string): DamageSourceInfo {
+  if (sourceKey === 'gun' || sourceKey === 'main_gun' || sourceKey === 'rifle') {
+    return { key: sourceKey, label: '先锋步枪', color: '#f8fafc', glyph: '⌖' };
+  }
+  if (sourceKey === 'wall_reflect' || sourceKey === 'reflect') {
+    return { key: sourceKey, label: '防线电网反伤', color: '#a855f7', glyph: '⚡' };
+  }
+  if (sourceKey === 'burn') {
+    return { key: sourceKey, label: '烈焰点燃', color: '#ff6b2b', glyph: '🔥' };
+  }
+  if (sourceKey === 'ice_shatter') {
+    return { key: sourceKey, label: '极寒冰碎', color: '#38bdf8', glyph: '❄' };
+  }
+  if (sourceKey === 'shock_arc') {
+    return { key: sourceKey, label: '感电弹射', color: '#a855f7', glyph: '⚡' };
+  }
+  if (sourceKey === 'elemental_chaos' || sourceKey === 'syn_elemental_chaos') {
+    return { key: sourceKey, label: '混沌元素坍缩', color: '#ec4899', glyph: '✦' };
+  }
+
+  const active = ACTIVE_SKILL_MAP[sourceKey as ActiveSkillId];
+  if (active) {
+    const vis = ELEMENT_VISUALS[active.element];
+    return { key: sourceKey, label: active.name, color: vis.color, glyph: vis.glyph };
+  }
+
+  const syn = SYNERGY_MAP[sourceKey as SynergyId];
+  if (syn) {
+    const vis = ELEMENT_VISUALS[syn.element];
+    return { key: sourceKey, label: syn.name, color: '#facc15', glyph: vis.glyph };
+  }
+
+  return { key: sourceKey, label: sourceKey, color: '#94a3b8', glyph: '◈' };
+}
+
+export function isKnownCardId(id: string): id is CardId {
+  return (
+    id in ACTIVE_SKILL_MAP ||
+    id in GUN_UPGRADE_MAP ||
+    id in SKILL_UPGRADE_MAP ||
+    id in SYNERGY_MAP ||
+    id in FALLBACK_CARD_MAP
+  );
+}
