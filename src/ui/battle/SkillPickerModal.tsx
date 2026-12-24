@@ -168,7 +168,9 @@ export function SkillPickerModal({
             const tier = resolveOfferTier(offer);
             const isT3Branch = isUltimateBranchOffer(offer);
             const unlocksBranchLabel =
-              tier === 2 ? getUnlocksBranchLabel(offer.cardId, offer.unlocksBranchLabel) : undefined;
+              tier === 2
+                ? getUnlocksBranchLabel(offer.cardId, offer.unlocksBranchLabel, offer.tier)
+                : undefined;
             const exclusiveWithLabel = isT3Branch
               ? getExclusiveWithLabel(offer.cardId, offer.exclusiveWithLabel)
               : undefined;
@@ -240,7 +242,10 @@ export function SkillPickerModal({
                 data-card-tier={tier ?? ''}
               >
                 {/* Top Quality Metallic Trim Strip */}
-                <span className={`df-offer-trim rarity-${offer.rarity}`} aria-hidden="true" />
+                <span
+                  className={`df-offer-trim rarity-${offer.rarity}${isSynergy ? ' is-synergy' : ''}`}
+                  aria-hidden="true"
+                />
 
                 {isSynergy && (
                   <span className="df-synergy-corner-ribbon">

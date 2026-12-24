@@ -185,6 +185,12 @@ describe('M7-B battleMeta, skill tree UI, icons, and ArmoryTab', () => {
     }
     expect(prereqCount).toBe(14);
     expect(getUnlocksBranchLabel('thermo_radius', '自定义分支')).toBe('自定义分支');
+    expect(getUnlocksBranchLabel('thermo_radius', '')).toBeUndefined();
+    expect(getUnlocksBranchLabel('thermo_radius', '   ')).toBeUndefined();
+    expect(getUnlocksBranchLabel('thermo_radius', undefined, 2)).toBeUndefined();
+    expect(getUnlocksBranchLabel('thermo_radius', '', 2)).toBeUndefined();
+    expect(getUnlocksBranchLabel('thermo_radius', '封路油海', 2)).toBe('封路油海');
+    expect(getUnlocksBranchLabel('thermo_radius', undefined, undefined)).toBe('封路油海');
 
     const t3List = SKILL_UPGRADES.filter((u) => u.tier === 3);
     for (const branch of t3List) {
@@ -367,6 +373,81 @@ describe('M7-B battleMeta, skill tree UI, icons, and ArmoryTab', () => {
     );
     expect(rogueGoldHtml).not.toContain('df-synergy-corner-ribbon');
     expect(rogueGoldHtml).not.toContain('协同进化');
+    expect(rogueGoldHtml).not.toContain('df-offer-trim rarity-gold is-synergy');
+    expect(html).toContain('df-offer-trim rarity-gold is-synergy');
+  });
+
+  it('respects v2 T2 unlocksBranchLabel suppression while preserving legacy static fallback', () => {
+    const baseT2Offer: SkillOffer = {
+      cardId: 'thermo_radius',
+      kind: 'skill_upgrade',
+      rarity: 'blue',
+      title: '冲击扩容',
+      description: SKILL_UPGRADE_MAP.thermo_radius.description,
+      element: 'fire',
+      currentStacks: 1,
+      maxStacks: 2,
+      parentSkillId: 'thermobaric',
+    };
+
+    // v2 T2 offer with downstream suppressed (unlocksBranchLabel: undefined)
+    const v2SuppressedUndefinedHtml = renderToStaticMarkup(
+      createElement(SkillPickerModal, {
+        offers: [{ ...baseT2Offer, tier: 2, unlocksBranchLabel: undefined }],
+        level: 6,
+        pendingLevelUps: 1,
+        rerollsLeft: 2,
+        onPick: () => {},
+        onReroll: () => {},
+      }),
+    );
+    expect(v2SuppressedUndefinedHtml).toContain('进阶改造');
+    expect(v2SuppressedUndefinedHtml).not.toContain('进阶前置');
+    expect(v2SuppressedUndefinedHtml).not.toContain('可解锁分支：');
+
+    // v2 T2 offer with explicit empty string (unlocksBranchLabel: '')
+    const v2SuppressedEmptyHtml = renderToStaticMarkup(
+      createElement(SkillPickerModal, {
+        offers: [{ ...baseT2Offer, tier: 2, unlocksBranchLabel: '' }],
+        level: 6,
+        pendingLevelUps: 1,
+        rerollsLeft: 2,
+        onPick: () => {},
+        onReroll: () => {},
+      }),
+    );
+    expect(v2SuppressedEmptyHtml).toContain('进阶改造');
+    expect(v2SuppressedEmptyHtml).not.toContain('进阶前置');
+    expect(v2SuppressedEmptyHtml).not.toContain('可解锁分支：');
+
+    // v2 T2 offer with active downstream T3 preview
+    const v2ActiveBranchHtml = renderToStaticMarkup(
+      createElement(SkillPickerModal, {
+        offers: [{ ...baseT2Offer, tier: 2, unlocksBranchLabel: '封路油海' }],
+        level: 4,
+        pendingLevelUps: 1,
+        rerollsLeft: 2,
+        onPick: () => {},
+        onReroll: () => {},
+      }),
+    );
+    expect(v2ActiveBranchHtml).toContain('进阶前置');
+    expect(v2ActiveBranchHtml).toContain('可解锁分支：封路油海');
+    expect(v2ActiveBranchHtml).not.toContain('进阶改造');
+
+    // Legacy offer (tier: undefined, unlocksBranchLabel: undefined) uses static fallback cleanly
+    const legacyHtml = renderToStaticMarkup(
+      createElement(SkillPickerModal, {
+        offers: [{ ...baseT2Offer, tier: undefined, unlocksBranchLabel: undefined }],
+        level: 4,
+        pendingLevelUps: 1,
+        rerollsLeft: 2,
+        onPick: () => {},
+        onReroll: () => {},
+      }),
+    );
+    expect(legacyHtml).toContain('进阶前置');
+    expect(legacyHtml).toContain('可解锁分支：封路油海');
   });
 
   it('renders BattleHud standby slot, compact single-line Boss shield bar, pause picked amber chips, and out-of-range focus hint with zero jargon', () => {

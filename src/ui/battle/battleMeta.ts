@@ -150,9 +150,14 @@ export function resolveOfferTier(
 export function getUnlocksBranchLabel(
   cardId: string,
   offerLabel?: string,
+  offerTier?: 1 | 2 | 3,
 ): string | undefined {
-  if (offerLabel && offerLabel.trim().length > 0) {
-    return offerLabel.trim();
+  if (offerLabel !== undefined) {
+    const trimmed = offerLabel.trim();
+    return trimmed.length > 0 ? trimmed : undefined;
+  }
+  if (offerTier !== undefined) {
+    return undefined;
   }
   return PREREQ_TO_BRANCH_MAP[cardId]?.name;
 }

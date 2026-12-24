@@ -947,7 +947,7 @@
   background: linear-gradient(90deg, #c2410c, #f97316, #fbbf24, #ea580c);
 }
 
-.df-offer-trim.rarity-gold {
+.df-offer-trim.rarity-gold.is-synergy {
   height: 4px;
   background: linear-gradient(90deg, #f59e0b, #fef08a, #f97316, #fde047);
   background-size: 200% 100%;
